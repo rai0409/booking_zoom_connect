@@ -459,7 +459,10 @@ export class BookingService {
     const leadTimeMinutes = Number(cfg.lead_time_minutes ?? 0);
     const bufferMinutes = Number(cfg.buffer_minutes ?? 10);
     const maxDaysAhead = Number(cfg.max_days_ahead ?? 7);
-    const closedDates: string[] = Array.isArray(cfg.closed_dates) ? cfg.closed_dates : [];
+    const closedDates: string[] = Array.isArray(cfg.closed_dates)
+      ? cfg.closed_dates.filter((d: unknown) => typeof d === "string")
+      : [];
+    const useJpHolidays = cfg.use_jp_holidays === true;
 
     const defaultWeekly: Record<string, any> = {
       mon: { open: "09:00", close: "18:00", breaks: [] },
@@ -476,7 +479,7 @@ export class BookingService {
       ...((cfg.weekly || {}) as Record<string, any>)
     };
 
-    return { slotMinutes, leadTimeMinutes, bufferMinutes, maxDaysAhead, closedDates, weekly };
+    return { slotMinutes, leadTimeMinutes, bufferMinutes, maxDaysAhead, closedDates, useJpHolidays, weekly };
   }
 
   private parseHm(hm: string, fallback: number) {
@@ -496,48 +499,83 @@ export class BookingService {
 
     const todayLocal = DateTime.utc().setZone(tzForAvailability).startOf("day");
     const targetLocal = dayStart.startOf("day");
+    const targetLocalDate = targetLocal.toFormat("yyyy-LL-dd");
     if (targetLocal < todayLocal) return null;
     if (targetLocal > todayLocal.plus({ days: maxDaysAhead })) return null;
-    if (closedDates.includes(date)) return null;
+    if (closedDates.includes(targetLocalDate)) return null;
 
     const weekdayKey = targetLocal.toFormat("ccc").toLowerCase();
     const dayCfg = weekly[weekdayKey];
+    if (!dayCfg) return null;
 
-    if (!dayCfg || dayCfg.closed === true) return null;
+    const daySlotRanges: Array<{ startMin: number; endMin: number; breakRanges: Array<{ startMin: number; endMin: number }> }> = [];
+    const usesWeeklySlots =
+      typeof dayCfg === "object" && dayCfg !== null && (Array.isArray(dayCfg?.slots) || Object.prototype.hasOwnProperty.call(dayCfg, "enabled"));
+    if (usesWeeklySlots) {
+      if (dayCfg.enabled === false) return null;
+      const cfgSlots = Array.isArray(dayCfg.slots) ? dayCfg.slots : [];
+      for (const slot of cfgSlots) {
+        const startMin = this.parseHm(slot?.start, -1);
+        const endMin = this.parseHm(slot?.end, -1);
+        if (startMin >= 0 && endMin > startMin) {
+          daySlotRanges.push({ startMin, endMin, breakRanges: [] });
+        }
+      }
+      if (daySlotRanges.length === 0) return null;
+    } else {
+      if (dayCfg.closed === true) return null;
 
-    const openMin = this.parseHm(dayCfg?.open, 9 * 60);
-    const closeMin = this.parseHm(dayCfg?.close, 18 * 60);
-    if (closeMin <= openMin) return null;
+      const openMin = this.parseHm(dayCfg?.open, 9 * 60);
+      const closeMin = this.parseHm(dayCfg?.close, 18 * 60);
+      if (closeMin <= openMin) return null;
 
-    const breaks = Array.isArray(dayCfg?.breaks) ? dayCfg.breaks : [];
-    const breakRanges = breaks
-      .map((b: any) => ({
-        startMin: this.parseHm(b?.start, -1),
-        endMin: this.parseHm(b?.end, -1)
-      }))
-      .filter((r: any) => r.startMin >= 0 && r.endMin > r.startMin);
+      const breaks = Array.isArray(dayCfg?.breaks) ? dayCfg.breaks : [];
+      const breakRanges = breaks
+        .map((b: any) => ({
+          startMin: this.parseHm(b?.start, -1),
+          endMin: this.parseHm(b?.end, -1)
+        }))
+        .filter((r: any) => r.startMin >= 0 && r.endMin > r.startMin);
+      daySlotRanges.push({ startMin: openMin, endMin: closeMin, breakRanges });
+    }
 
-    const dayOpen = targetLocal.set({ hour: Math.floor(openMin / 60), minute: openMin % 60, second: 0, millisecond: 0 });
-    const dayEnd = targetLocal.set({ hour: Math.floor(closeMin / 60), minute: closeMin % 60, second: 0, millisecond: 0 });
+    const dayOpenMin = Math.min(...daySlotRanges.map((r) => r.startMin));
+    const dayEndMin = Math.max(...daySlotRanges.map((r) => r.endMin));
+    const dayOpen = targetLocal.set({ hour: Math.floor(dayOpenMin / 60), minute: dayOpenMin % 60, second: 0, millisecond: 0 });
+    const dayEnd = targetLocal.set({ hour: Math.floor(dayEndMin / 60), minute: dayEndMin % 60, second: 0, millisecond: 0 });
     const leadCutoffUtc = DateTime.utc().plus({ minutes: leadTimeMinutes });
 
     const slots: AvailabilitySlot[] = [];
-    let cursor = dayOpen;
-    while (cursor.plus({ minutes: slotMinutes }) <= dayEnd) {
-      const end = cursor.plus({ minutes: slotMinutes });
-      const startMinLocal = cursor.hour * 60 + cursor.minute;
-      const endMinLocal = end.hour * 60 + end.minute;
-      const overlapsBreak = breakRanges.some((r: any) => startMinLocal < r.endMin && endMinLocal > r.startMin);
-      if (!overlapsBreak) {
-        const startUtc = cursor.toUTC();
-        if (startUtc >= leadCutoffUtc) {
-          slots.push({
-            start_at_utc: startUtc.toISO() || "",
-            end_at_utc: end.toUTC().toISO() || ""
-          });
+    for (const range of daySlotRanges) {
+      const rangeStart = targetLocal.set({
+        hour: Math.floor(range.startMin / 60),
+        minute: range.startMin % 60,
+        second: 0,
+        millisecond: 0
+      });
+      const rangeEnd = targetLocal.set({
+        hour: Math.floor(range.endMin / 60),
+        minute: range.endMin % 60,
+        second: 0,
+        millisecond: 0
+      });
+      let cursor = rangeStart;
+      while (cursor.plus({ minutes: slotMinutes }) <= rangeEnd) {
+        const end = cursor.plus({ minutes: slotMinutes });
+        const startMinLocal = cursor.hour * 60 + cursor.minute;
+        const endMinLocal = end.hour * 60 + end.minute;
+        const overlapsBreak = range.breakRanges.some((r) => startMinLocal < r.endMin && endMinLocal > r.startMin);
+        if (!overlapsBreak) {
+          const startUtc = cursor.toUTC();
+          if (startUtc >= leadCutoffUtc) {
+            slots.push({
+              start_at_utc: startUtc.toISO() || "",
+              end_at_utc: end.toUTC().toISO() || ""
+            });
+          }
         }
+        cursor = end;
       }
-      cursor = end;
     }
 
     return {
@@ -847,14 +885,16 @@ export class BookingService {
       const hours = this.parseBusinessHours(tenant);
       const targetLocal = DateTime.fromFormat(date, "yyyy-LL-dd", { zone: tzForAvailability });
       const dayCfg = hours.weekly[targetLocal.toFormat("ccc").toLowerCase()] || {};
+      const usesWeeklySlots =
+        typeof dayCfg === "object" && dayCfg !== null && (Array.isArray(dayCfg?.slots) || Object.prototype.hasOwnProperty.call(dayCfg, "enabled"));
       logAvailabilityDebug("availability_debug_context", {
         tenantSlug,
         tenantId: tenant.id,
         salespersonId: salespersonId ?? null,
         effectiveTimezone: tzForAvailability,
         targetLocalDate: date,
-        open: dayCfg.open ?? "09:00",
-        close: dayCfg.close ?? "17:00",
+        weeklyEnabled: usesWeeklySlots ? dayCfg.enabled !== false : dayCfg.closed !== true,
+        weeklySlots: usesWeeklySlots ? (Array.isArray(dayCfg.slots) ? dayCfg.slots : []) : [{ start: dayCfg.open ?? "09:00", end: dayCfg.close ?? "17:00" }],
         breaks: Array.isArray(dayCfg.breaks) ? dayCfg.breaks : [],
         slotMinutes: hours.slotMinutes,
         bufferMinutes: hours.bufferMinutes,

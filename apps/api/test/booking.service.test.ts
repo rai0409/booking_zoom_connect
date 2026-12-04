@@ -349,6 +349,87 @@ describe("BookingService", () => {
     expect(refreshedTenant?.rr_cursor).toEqual(0);
   });
 
+  test("availability returns [] on 2026-03-29 and weekday slots on 2026-03-30 in Asia/Tokyo", async () => {
+    const fixedNow = DateTime.utc(2026, 3, 20, 0, 0, 0);
+    const utcSpy = jest.spyOn(DateTime, "utc").mockReturnValue(fixedNow as any);
+    try {
+      const tenant = await prisma.tenant.findUnique({ where: { slug: "acme" } });
+      expect(tenant).toBeTruthy();
+
+      await prisma.tenant.update({
+        where: { id: tenant!.id },
+        data: {
+          public_timezone: "Asia/Tokyo",
+          public_business_hours: {
+            slot_minutes: 60,
+            lead_time_minutes: 0,
+            buffer_minutes: 0,
+            max_days_ahead: 30,
+            weekly: {
+              mon: { enabled: true, slots: [{ start: "09:00", end: "18:00" }] },
+              tue: { enabled: true, slots: [{ start: "09:00", end: "18:00" }] },
+              wed: { enabled: true, slots: [{ start: "09:00", end: "18:00" }] },
+              thu: { enabled: true, slots: [{ start: "09:00", end: "18:00" }] },
+              fri: { enabled: true, slots: [{ start: "09:00", end: "18:00" }] },
+              sat: { enabled: false, slots: [] },
+              sun: { enabled: false, slots: [] }
+            },
+            closed_dates: ["2026-03-29"],
+            use_jp_holidays: true
+          }
+        }
+      });
+
+      (service as any).availabilityCache.clear();
+      const onWeekend = await service.getAvailability("acme", undefined, "2026-03-29");
+      expect(onWeekend).toEqual([]);
+
+      const onWeekday = await service.getAvailability("acme", undefined, "2026-03-30");
+      expect(onWeekday.length).toBeGreaterThan(0);
+      expect(onWeekday.some((s) => s.start_at_utc.startsWith("2026-03-30T00:00:00"))).toBeTruthy();
+    } finally {
+      utcSpy.mockRestore();
+    }
+  });
+
+  test("closed_dates takes precedence over weekly enabled slots", async () => {
+    const fixedNow = DateTime.utc(2026, 3, 20, 0, 0, 0);
+    const utcSpy = jest.spyOn(DateTime, "utc").mockReturnValue(fixedNow as any);
+    try {
+      const tenant = await prisma.tenant.findUnique({ where: { slug: "acme" } });
+      expect(tenant).toBeTruthy();
+
+      await prisma.tenant.update({
+        where: { id: tenant!.id },
+        data: {
+          public_timezone: "Asia/Tokyo",
+          public_business_hours: {
+            slot_minutes: 60,
+            lead_time_minutes: 0,
+            buffer_minutes: 0,
+            max_days_ahead: 30,
+            weekly: {
+              mon: { enabled: true, slots: [{ start: "09:00", end: "11:00" }] },
+              tue: { enabled: true, slots: [{ start: "09:00", end: "11:00" }] },
+              wed: { enabled: true, slots: [{ start: "09:00", end: "11:00" }] },
+              thu: { enabled: true, slots: [{ start: "09:00", end: "11:00" }] },
+              fri: { enabled: true, slots: [{ start: "09:00", end: "11:00" }] },
+              sat: { enabled: true, slots: [{ start: "09:00", end: "11:00" }] },
+              sun: { enabled: true, slots: [{ start: "09:00", end: "11:00" }] }
+            },
+            closed_dates: ["2026-03-30"]
+          }
+        }
+      });
+
+      (service as any).availabilityCache.clear();
+      const closed = await service.getAvailability("acme", undefined, "2026-03-30");
+      expect(closed).toEqual([]);
+    } finally {
+      utcSpy.mockRestore();
+    }
+  });
+
   test("availability union returns slots where at least one salesperson is free", async () => {
     const tenant = await prisma.tenant.findUnique({ where: { slug: "acme" } });
     expect(tenant).toBeTruthy();

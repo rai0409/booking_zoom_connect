@@ -21,6 +21,24 @@ const DEV_SALESPERSONS = [
   }
 ] as const;
 
+const ACME_PUBLIC_BUSINESS_HOURS = {
+  slot_minutes: 60,
+  lead_time_minutes: 0,
+  buffer_minutes: 10,
+  max_days_ahead: 30,
+  weekly: {
+    mon: { enabled: true, slots: [{ start: "09:00", end: "18:00" }] },
+    tue: { enabled: true, slots: [{ start: "09:00", end: "18:00" }] },
+    wed: { enabled: true, slots: [{ start: "09:00", end: "18:00" }] },
+    thu: { enabled: true, slots: [{ start: "09:00", end: "18:00" }] },
+    fri: { enabled: true, slots: [{ start: "09:00", end: "18:00" }] },
+    sat: { enabled: false, slots: [] },
+    sun: { enabled: false, slots: [] }
+  },
+  closed_dates: ["2026-03-29"],
+  use_jp_holidays: true
+} as const;
+
 async function main() {
   const tenant = await prisma.tenant.upsert({
     where: { slug: "acme" },
@@ -72,7 +90,11 @@ async function main() {
   // Ensure dev tenant is public-enabled for public booking (runs after migrate reset)
   await prisma.tenant.updateMany({
     where: { slug: "acme" },
-    data: { public_booking_enabled: true, public_timezone: "Asia/Tokyo" }
+    data: {
+      public_booking_enabled: true,
+      public_timezone: "Asia/Tokyo",
+      public_business_hours: ACME_PUBLIC_BUSINESS_HOURS
+    }
   });
 }
 
