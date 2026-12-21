@@ -9,6 +9,9 @@
       "outputs": [
         "dist/**",
         ".next/**"
+      ],
+      "dependsOn": [
+        "^build"
       ]
     },
     "lint": {},

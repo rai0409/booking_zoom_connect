@@ -1,11 +1,10 @@
-import { BadRequestException, Body, Controller, Get, Headers, HttpException, Inject, Param, Post, Query, Req } from "@nestjs/common";
+import { BadRequestException, Body, Controller, Get, Header, Headers, HttpException, Inject, Param, Post, Query, Req } from "@nestjs/common";
 import type { Request } from "express";
 import { BookingService } from "./services/booking.service";
 import { AvailabilityQueryDto } from "./dto/public/availability.query.dto";
 import { CreateHoldDto } from "./dto/public/create-hold.dto";
 import { VerifyEmailDto } from "./dto/public/verify-email.dto";
 import { ConfirmDto } from "./dto/public/confirm.dto";
-import { ConfirmByIdDto } from "./dto/public/confirm-by-id.dto";
 import { CancelBookingDto } from "./dto/public/cancel-booking.dto";
 import { RescheduleBookingDto } from "./dto/public/reschedule-booking.dto";
 import { log } from "./utils/logger";
@@ -88,6 +87,20 @@ export class PublicController {
     return this.bookingService.sendVerificationPublic(tenantSlug, body.booking_id, idempotencyKey, requestId);
   }
 
+  @Get(":tenantSlug/link-preview")
+  @Header("Cache-Control", "private, no-store")
+  preview(@Param("tenantSlug") slug: string, @Headers("authorization") authorization: string | undefined,
+    @Query("action") action: string, @Query("id") id?: string) {
+    if (action !== "confirm" && action !== "cancel" && action !== "reschedule") throw new BadRequestException();
+    const token = authorization?.match(/^Bearer ([^ ]{1,2048})$/)?.[1];
+    return this.bookingService.previewPublicLink(slug, action, token, id);
+  }
+
+  @Post(":tenantSlug/auth/recover")
+  recover(@Param("tenantSlug") tenantSlug: string, @Body() body: ConfirmDto, @Headers("Idempotency-Key") key?: string) {
+    return this.bookingService.requestLegacyRecovery(tenantSlug, body.token, key);
+  }
+
   @Post(":tenantSlug/confirm")
   async confirm(
     @Req() req: Request,
@@ -119,18 +132,6 @@ export class PublicController {
       });
       throw new HttpException({ message: "Internal server error", code: "INTERNAL_ERROR" }, 500);
     }
-  }
-
-  @Post(":tenantSlug/confirm-by-id")
-  async confirmById(
-    @Req() req: Request,
-    @Param("tenantSlug") tenantSlug: string,
-    @Headers("Idempotency-Key") idempotencyKey: string,
-    @Body() body: ConfirmByIdDto
-  ) {
-    const requestId = (req as RequestWithId).requestId;
-    log("info", "public_confirm_by_id_request", { tenantSlug, requestId, bookingId: body.booking_id });
-    return this.bookingService.confirmBookingPublicById(tenantSlug, body.booking_id, body.token, idempotencyKey, requestId);
   }
 
   @Post(":tenantSlug/bookings/:id/cancel")

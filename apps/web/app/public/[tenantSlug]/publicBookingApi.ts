@@ -1,3 +1,4 @@
+import { serverOrigin } from "../../server-origin";
 import { z } from "zod";
 import {
   CancelResponseSchema,
@@ -46,15 +47,6 @@ export class PublicApiParseError extends Error {
   }
 }
 
-function getAppUrlOrThrow(): string {
-  const appUrl = process.env.APP_URL?.trim();
-  if (!appUrl) {
-    throw new Error("APP_URL is required for server-side public booking requests.");
-  }
-
-  return appUrl.endsWith("/") ? appUrl.slice(0, -1) : appUrl;
-}
-
 function readText(res: Response): Promise<string> {
   return res.text();
 }
@@ -73,7 +65,7 @@ function buildQuery(params: Record<string, string | undefined>): string {
 
 function parseWithSchema<T>(
   text: string,
-  schema: z.ZodType<T, z.ZodTypeDef, unknown>,
+  schema: z.ZodType<T>,
   schemaName: string
 ): T {
   let parsedJson: unknown;
@@ -93,7 +85,7 @@ function parseWithSchema<T>(
 }
 
 async function serverRequest(pathname: string, init?: RequestInit): Promise<RequestResult> {
-  const url = `${getAppUrlOrThrow()}${pathname}`;
+  const url = `${serverOrigin("APP_URL")}${pathname}`;
   const res = await fetch(url, {
     cache: "no-store",
     ...init
@@ -108,12 +100,12 @@ export async function fetchAvailabilityServer(
   salespersonId?: string
 ): Promise<RequestResult> {
   return serverRequest(
-    `/api/public/${tenantSlug}/availability${buildQuery({ date, salesperson: salespersonId })}`
+    `/api/public/${encodeURIComponent(tenantSlug)}/availability${buildQuery({ date, salesperson: salespersonId })}`
   );
 }
 
 export async function fetchSalespersonsServer(tenantSlug: string): Promise<RequestResult> {
-  return serverRequest(`/api/public/${tenantSlug}/salespersons`);
+  return serverRequest(`/api/public/${encodeURIComponent(tenantSlug)}/salespersons`);
 }
 
 export async function createHoldServer(
@@ -121,7 +113,7 @@ export async function createHoldServer(
   payload: HoldPayload,
   idempotencyKey: string
 ): Promise<RequestResult> {
-  return serverRequest(`/api/public/${tenantSlug}/holds`, {
+  return serverRequest(`/api/public/${encodeURIComponent(tenantSlug)}/holds`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -136,7 +128,7 @@ export async function sendVerifyEmailServer(
   bookingId: string,
   idempotencyKey: string
 ): Promise<RequestResult> {
-  return serverRequest(`/api/public/${tenantSlug}/verify-email`, {
+  return serverRequest(`/api/public/${encodeURIComponent(tenantSlug)}/verify-email`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -151,7 +143,7 @@ export async function confirmBookingServer(
   token: string,
   idempotencyKey: string
 ): Promise<RequestResult> {
-  return serverRequest(`/api/public/${tenantSlug}/confirm`, {
+  return serverRequest(`/api/public/${encodeURIComponent(tenantSlug)}/confirm`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -167,7 +159,7 @@ export async function cancelBookingServer(
   token: string,
   idempotencyKey: string
 ): Promise<RequestResult> {
-  return serverRequest(`/api/public/${tenantSlug}/bookings/${bookingId}/cancel`, {
+  return serverRequest(`/api/public/${encodeURIComponent(tenantSlug)}/bookings/${encodeURIComponent(bookingId)}/cancel`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -184,7 +176,7 @@ export async function rescheduleBookingServer(
   slot: Slot,
   idempotencyKey: string
 ): Promise<RequestResult> {
-  return serverRequest(`/api/public/${tenantSlug}/bookings/${bookingId}/reschedule`, {
+  return serverRequest(`/api/public/${encodeURIComponent(tenantSlug)}/bookings/${encodeURIComponent(bookingId)}/reschedule`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -205,7 +197,7 @@ export async function fetchAvailabilityClient(
   signal?: AbortSignal
 ): Promise<RequestResult> {
   const res = await fetch(
-    `/api/public/${tenantSlug}/availability${buildQuery({ date, salesperson: salespersonId })}`,
+    `/api/public/${encodeURIComponent(tenantSlug)}/availability${buildQuery({ date, salesperson: salespersonId })}`,
     {
       cache: "no-store",
       signal

@@ -1,9 +1,12 @@
+import { readSecurity } from "./security-config";
+
 const normalizeBaseUrl = (raw: string, fallback: string): string => {
   const value = (raw || fallback).trim();
   return value.replace(/\/+$/, "");
 };
 
 export const config = {
+  security: readSecurity(process.env),
   baseUrl: normalizeBaseUrl(
     process.env.BASE_URL || process.env.PUBLIC_BASE_URL || process.env.APP_BASE_URL || "",
     "http://localhost:3000"

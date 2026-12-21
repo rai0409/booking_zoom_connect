@@ -8,20 +8,18 @@ import type { BookingMode, PublicFlashMessage, Slot } from "./types";
 export const dynamic = "force-dynamic";
 
 type PageProps = {
-  params: { tenantSlug: string };
-  searchParams?: Record<string, string | string[] | undefined>;
+  params: Promise<{ tenantSlug: string }>;
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
 };
 
-export default async function PublicTenantPage({ params, searchParams }: PageProps) {
+export default async function PublicTenantPage(props: PageProps) {
+  const [params, searchParams] = await Promise.all([props.params, props.searchParams]);
   const today = todayJstYmd();
   const date = normalizeYmd(readSearchParam(searchParams?.date), today);
 
   const status = readSearchParam(searchParams?.status);
   const errorCode = readSearchParam(searchParams?.error);
 
-  const defaultName = readSearchParam(searchParams?.name).slice(0, 120);
-  const defaultEmail = readSearchParam(searchParams?.email).slice(0, 320);
-  const defaultPublicNotes = readSearchParam(searchParams?.public_notes).slice(0, 500);
   const defaultBookingMode: BookingMode = readSearchParam(searchParams?.booking_mode) === "offline" ? "offline" : "online";
 
   let slots: Slot[] = [];
@@ -46,7 +44,7 @@ export default async function PublicTenantPage({ params, searchParams }: PagePro
   if (status === "verification_sent") {
     flashMessage = {
       tone: "success",
-      text: "確認メールを送信しました。メール内リンクを開くと予約が確定します。"
+      text: "確認メールの送信を受け付けました。届いたリンクを開き、確定ボタンを押してください。"
     };
   }
   if (status === "book_error") {
@@ -56,7 +54,7 @@ export default async function PublicTenantPage({ params, searchParams }: PagePro
     };
   }
 
-  const debugEnabled = readSearchParam(searchParams?.debug) === "1";
+  const debugEnabled = process.env.NODE_ENV !== "production" && readSearchParam(searchParams?.debug) === "1";
 
   return (
     <PublicBookingFormView
@@ -65,9 +63,9 @@ export default async function PublicTenantPage({ params, searchParams }: PagePro
       slots={slots}
       flashMessage={flashMessage}
       availabilityError={availabilityError}
-      defaultName={defaultName}
-      defaultEmail={defaultEmail}
-      defaultPublicNotes={defaultPublicNotes}
+      defaultName=""
+      defaultEmail=""
+      defaultPublicNotes=""
       defaultBookingMode={defaultBookingMode}
       debugInfo={
         debugEnabled

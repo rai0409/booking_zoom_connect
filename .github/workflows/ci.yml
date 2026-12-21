@@ -6,7 +6,7 @@ on:
     branches: [ main ]
 
 jobs:
-  test-api:
+  verify:
     runs-on: ubuntu-latest
 
     services:
@@ -26,17 +26,20 @@ jobs:
 
     env:
       DATABASE_URL: postgresql://booking:booking@localhost:5432/booking?schema=public
-      NODE_ENV: test
+      ENV_FILE: /dev/null
+      GRAPH_ENABLED: "0"
+      GRAPH_MOCK: "true"
+      ZOOM_MOCK: "true"
+      NEXT_TELEMETRY_DISABLED: "1"
 
     steps:
       - uses: actions/checkout@v4
 
-      - uses: pnpm/action-setup@v4
-
       - uses: actions/setup-node@v4
         with:
-          node-version: 18
-          cache: pnpm
+          node-version-file: .nvmrc
+
+      - uses: pnpm/action-setup@v4
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -44,15 +47,6 @@ jobs:
       - name: Prisma validate
         working-directory: apps/api
         run: pnpm exec prisma validate
-
-      - name: Wait for Postgres
-        run: |
-          for i in {1..30}; do
-            (echo > /dev/tcp/127.0.0.1/5432) >/dev/null 2>&1 && exit 0
-            sleep 1
-          done
-          echo "Postgres not ready" >&2
-          exit 1
 
       - name: Apply migrations (deploy)
         working-directory: apps/api
@@ -62,6 +56,17 @@ jobs:
         working-directory: apps/api
         run: pnpm exec prisma generate
 
-      - name: Run tests
-        working-directory: apps/api
-        run: pnpm test -- --runInBand
+      - name: Build shared, API and Web
+        run: pnpm build --force
+
+      - name: Type check
+        run: pnpm -r typecheck
+
+      - name: Lint
+        run: pnpm lint --force
+
+      - name: Run API regression tests
+        run: pnpm --filter @booking/api test
+
+      - name: Audit production dependencies
+        run: pnpm audit --prod --audit-level high

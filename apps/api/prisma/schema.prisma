@@ -8,6 +8,9 @@ datasource db {
 }
 
 model Tenant {
+  memberships Membership[]
+  sessions CustomerSession[]
+  graph_epoch Int @default(0)
   id                     String              @id @default(uuid()) @db.Uuid
   name                   String
   slug                   String              @unique
@@ -33,6 +36,12 @@ model Tenant {
 }
 
 model Salesperson {
+  zoom ZoomConnection[]
+  graph_paused Boolean @default(false)
+  provision_failures Int @default(0)
+  provision_after DateTime? @db.Timestamptz(6)
+  provision_error String?
+  graph_epoch Int @default(0)
   id                  String              @id @default(uuid()) @db.Uuid
   tenant_id           String              @db.Uuid
   graph_user_id       String
@@ -45,6 +54,7 @@ model Salesperson {
   tenant              Tenant              @relation(fields: [tenant_id], references: [id])
   webhook_jobs        WebhookJob[]
 
+  @@unique([tenant_id, id])
   @@unique([tenant_id, graph_user_id])
   @@index([tenant_id, active])
   @@map("salespersons")
@@ -60,6 +70,7 @@ model Customer {
   bookings   Booking[]
   tenant     Tenant    @relation(fields: [tenant_id], references: [id])
 
+  @@unique([tenant_id, id])
   @@unique([tenant_id, email])
   @@map("customers")
 }
@@ -73,6 +84,8 @@ model Booking {
   end_at_utc                 DateTime          @db.Timestamptz(6)
   status                     BookingStatus
   idempotency_key            String
+  hold_request_hash          String?
+  email_verified_at          DateTime?         @db.Timestamptz(6)
   verify_token_jti           String?
   public_confirm_token       String?
   created_at                 DateTime          @default(now()) @db.Timestamptz(6)
@@ -81,8 +94,8 @@ model Booking {
   customer_notify_required   Boolean           @default(false)
   public_notes               String?
   booking_mode               String?
-  customer                   Customer          @relation(fields: [customer_id], references: [id])
-  salesperson                Salesperson       @relation(fields: [salesperson_id], references: [id])
+  customer                   Customer          @relation(fields: [tenant_id, customer_id], references: [tenant_id, id])
+  salesperson                Salesperson       @relation(fields: [tenant_id, salesperson_id], references: [tenant_id, id])
   tenant                     Tenant            @relation(fields: [tenant_id], references: [id])
   compensation_jobs          CompensationJob[]
   graph_event                GraphEvent?
@@ -175,7 +188,12 @@ model WebhookJob {
   dedupe_key                String?          @unique
   next_run_at_utc           DateTime?        @db.Timestamptz(6)
   processing_started_at_utc DateTime?        @db.Timestamptz(6)
-  raw_notification          Json?
+  legacy_notification Json? @ignore
+  binding_id String? @db.Uuid
+  result_hash String?
+  completion_order BigInt?
+  binding GraphSubscription? @relation(fields:[binding_id,tenant_id,salesperson_id,subscription_id],references:[id,tenant_id,salesperson_id,subscription_id],onUpdate:Restrict,onDelete:Restrict)
+  @@index([binding_id,resource_id,completion_order],map:"graph_job_history")
   salesperson               Salesperson      @relation(fields: [salesperson_id], references: [id])
   tenant                    Tenant           @relation(fields: [tenant_id], references: [id])
 
@@ -193,17 +211,30 @@ model GraphSubscription {
   expires_at      DateTime    @map("expiration_utc") @db.Timestamptz(6)
   created_at      DateTime    @default(now()) @map("created_at_utc") @db.Timestamptz(6)
   updated_at      DateTime    @updatedAt @map("updated_at_utc") @db.Timestamptz(6)
-  client_state    String?
+  legacy_client_state String? @ignore
+  state String @default("quarantined")
+  directory String?
+  mailbox String?
+  application String?
+  tenant_epoch Int?
+  staff_epoch Int?
+  secret_hash String?
+  retry_at DateTime? @db.Timestamptz(6)
+  failures Int @default(0)
+  jobs WebhookJob[]
   salesperson     Salesperson @relation(fields: [salesperson_id], references: [id])
   tenant          Tenant      @relation(fields: [tenant_id], references: [id])
 
-  @@unique([tenant_id, salesperson_id])
+  @@unique([id,tenant_id,salesperson_id,subscription_id],map:"graph_binding_unique")
   @@map("graph_subscriptions")
 }
 
 model IdempotencyKey {
   id         String   @id @default(uuid()) @db.Uuid
   tenant_id  String   @db.Uuid
+  booking_id   String? @db.Uuid
+  request_hash String?
+  response     Json?
   scope      String
   key        String
   created_at DateTime @default(now()) @db.Timestamptz(6)
@@ -256,4 +287,149 @@ enum WebhookJobStatus {
   processing
   done
   failed
+}
+
+enum CustomerRole {
+  OWNER
+  ADMIN
+  MEMBER
+}
+
+model User {
+  authEpoch Int @default(1)
+  id String @id @default(uuid()) @db.Uuid
+  issuer String
+  sub String
+  email String
+  active Boolean @default(true)
+  memberships Membership[]
+  sessions CustomerSession[]
+  @@unique([issuer, sub])
+  @@map("customer_users")
+}
+
+model Membership {
+  tenantId String @db.Uuid
+  userId String @db.Uuid
+  role CustomerRole
+  active Boolean @default(true)
+  version Int @default(1)
+  user User @relation(fields:[userId], references:[id])
+  tenant Tenant @relation(fields:[tenantId], references:[id])
+  invitations Invitation[]
+  @@id([tenantId,userId])
+  @@index([userId, active])
+  @@map("memberships")
+}
+
+model Invitation {
+  id String @id @default(uuid()) @db.Uuid
+  tenantId String @db.Uuid
+  creatorId String @db.Uuid
+  creatorVersion Int
+  creator Membership @relation(fields:[tenantId,creatorId],references:[tenantId,userId])
+  email String
+  role CustomerRole
+  digest String @unique
+  expires DateTime @db.Timestamptz
+  used DateTime? @db.Timestamptz
+  revoked DateTime? @db.Timestamptz
+  @@index([tenantId,email])
+  @@map("invitations")
+}
+
+model CustomerSession {
+  authEpoch Int @default(1)
+  digest String @id
+  userId String @db.Uuid
+  tenantId String? @db.Uuid
+  user User @relation(fields:[userId],references:[id])
+  tenant Tenant? @relation(fields:[tenantId],references:[id])
+  expires DateTime @db.Timestamptz
+  idle DateTime @db.Timestamptz
+  @@index([userId])
+  @@map("customer_sessions")
+}
+
+model LoginAttempt {
+  digest String @id
+  state String
+  nonce String
+  verifier String
+  issuer String
+  expires DateTime @db.Timestamptz
+  @@index([expires])
+  @@map("login_attempts")
+}
+
+model ZoomConnection {
+ id String @id @default(uuid()) @db.Uuid
+ tenant String @db.Uuid
+ staff String @db.Uuid
+ host Salesperson @relation(fields:[tenant,staff],references:[tenant_id,id])
+ generation Int @default(1)
+ status String @default("PENDING")
+ account String?
+ subject String? @unique
+ fence Int @default(0)
+ lease DateTime?
+ approval ZoomHostApproval?
+ credential ZoomCredential?
+ flows ZoomOAuthTransaction[]
+ operations ZoomOperation[]
+ @@index([status,lease])
+ @@unique([tenant,staff])
+ @@unique([tenant,id])
+}
+
+model ZoomHostApproval {
+ id String @id @db.Uuid
+ tenant String @db.Uuid
+ owner String @db.Uuid
+ ownerVersion Int
+ person String @db.Uuid
+ personVersion Int
+ connection ZoomConnection @relation(fields:[tenant,id],references:[tenant,id])
+ @@unique([tenant,id])
+ @@unique([tenant,person])
+}
+
+model ZoomCredential {
+ id String @id @db.Uuid
+ tenant String @db.Uuid
+ connection ZoomConnection @relation(fields:[tenant,id],references:[tenant,id])
+ generation Int
+ keyVersion String
+ sealed String
+ expires DateTime
+ scope String
+ @@unique([tenant,id])
+}
+
+model ZoomOAuthTransaction {
+ digest String @id
+ session String
+ id String @db.Uuid
+ tenant String @db.Uuid
+ generation Int
+ expires DateTime
+ connection ZoomConnection @relation(fields:[tenant,id],references:[tenant,id])
+ @@index([expires])
+}
+
+// Contains internal correlation IDs only. Never store a response or a token here.
+model ZoomOperation {
+ id String @id @default(uuid()) @db.Uuid
+ tenant String @db.Uuid
+ connectionId String @db.Uuid
+ connection ZoomConnection @relation(fields:[tenant,connectionId],references:[tenant,id])
+ generation Int
+ fence Int
+ kind String
+ outcome String @default("SENT")
+ started DateTime @default(now()) @db.Timestamptz(6)
+ updated DateTime @updatedAt @db.Timestamptz(6)
+ evidence String? @unique
+ @@unique([connectionId,generation,fence,kind])
+ @@index([outcome,started])
 }

@@ -1,15 +1,6 @@
 import "reflect-metadata";
-import { randomUUID } from "node:crypto";
 import * as dotenv from "dotenv";
-import { NestFactory } from "@nestjs/core";
-import { AppModule } from "../app.module";
-import { GraphSubscriptionWorker } from "../services/graph-subscription.worker";
 
-const g = globalThis as any;
-if (!g.crypto) g.crypto = {};
-if (typeof g.crypto.randomUUID !== "function") {
-  g.crypto.randomUUID = randomUUID;
-}
 
 function assertApiBaseUrl(): string {
   const apiBaseUrl = String(process.env.API_BASE_URL || "").trim();
@@ -22,8 +13,8 @@ function assertApiBaseUrl(): string {
     throw new Error("API_BASE_URL must not use localhost/127.0.0.1/0.0.0.0");
   }
 
-  if (lower.startsWith("http://")) {
-    console.warn(`warning: API_BASE_URL is not https: ${apiBaseUrl}`);
+  if (!lower.startsWith("https://")) {
+    throw new Error("API_BASE_URL must use HTTPS");
   }
 
   return apiBaseUrl;
@@ -32,25 +23,24 @@ function assertApiBaseUrl(): string {
 async function main() {
   dotenv.config({ path: process.env.ENV_FILE || ".env" });
 
-  const apiBaseUrl = assertApiBaseUrl();
-  const notificationUrl = `${apiBaseUrl.replace(/\/$/, "")}/v1/webhooks/graph`;
-  console.log(`API_BASE_URL=${apiBaseUrl}`);
-  console.log(`notificationUrl=${notificationUrl}`);
-
-  const app = await NestFactory.createApplicationContext(AppModule);
+  process.env.NODE_ENV ??= "production";
+  assertApiBaseUrl();
+  await import("../config");
+  const { prisma } = await import("../prisma");
+  const { GraphSubscriptionWorker } = await import("../services/graph-subscription.worker");
+  const worker = new GraphSubscriptionWorker();
   try {
-    const worker = app.get(GraphSubscriptionWorker);
-    await worker.runOnce();
-    await app.close();
-    process.exit(0);
-  } catch (err) {
-    await app.close().catch(() => {});
-    console.error(err instanceof Error ? err.stack || err.message : String(err));
-    process.exit(1);
+    const [op,id,...rest]=process.argv.slice(2);
+    if(!op) await worker.runOnce();
+    else if(op==="--stop" && id && !rest.length)await worker.stop(id);
+    else if(op==="--sync" && id && !rest.length)await worker.sync(id);
+    else throw new Error("Invalid command");
+  } finally {
+    await prisma.$disconnect();
   }
 }
 
 main().catch((err) => {
-  console.error(err instanceof Error ? err.stack || err.message : String(err));
+  console.error("Graph subscription command failed");
   process.exit(1);
 });

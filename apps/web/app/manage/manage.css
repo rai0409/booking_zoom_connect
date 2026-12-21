@@ -1,0 +1,74 @@
+.management {
+	max-width: 56rem;
+	margin: 2rem auto;
+	padding: 0 1rem;
+	color: #19364b;
+	overflow-wrap: anywhere;
+}
+.management header,
+.management form {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.7rem;
+	flex-wrap: wrap;
+}
+.management form {
+	justify-content: flex-start;
+	align-items: end;
+	margin: 1rem 0;
+}
+.management fieldset {
+	min-width: 0;
+	border: 0;
+	padding: 0;
+}
+.management section {
+	margin: 1rem 0;
+	border: 1px solid #c8dce0;
+	border-radius: 14px;
+	background: white;
+	padding: 1.2rem;
+}
+.management h1,
+.management h2,
+.management h3 {
+	font-weight: 700;
+	margin: 0.6rem 0;
+}
+.management h1 {
+	font-size: 1.6rem;
+}
+.management h2 {
+	font-size: 1.2rem;
+}
+.management input,
+.management select,
+.management button {
+	display: block;
+	padding: 0.65rem;
+	border-radius: 8px;
+	border: 1px solid #8198ab;
+	max-width: 100%;
+	min-height: 44px;
+}
+.management button {
+	background: #13596b;
+	color: white;
+	cursor: pointer;
+	margin-top: 0.3rem;
+}
+.management button[aria-pressed="true"] {
+	background: #20344e;
+}
+.management :focus-visible {
+	outline: 3px solid #bf6412;
+	outline-offset: 3px;
+}
+.management label {
+	max-width: 100%;
+	font-size: 0.92rem;
+}
+.management button:disabled {
+	opacity: 0.65;
+}
