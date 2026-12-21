@@ -1,3 +1,6 @@
+import { ZoomRecoveryWorker } from "./zoom-recovery.worker";
+import { ZoomController } from "./zoom";
+import { CustomerController } from "./customer.controller";
 import { Module } from "@nestjs/common";
 import { ScheduleModule } from "@nestjs/schedule";
 import { HealthController } from "./health.controller";
@@ -17,6 +20,8 @@ import { CompensationWorker } from "./services/compensation.worker";
 @Module({
   imports: [ScheduleModule.forRoot()],
   controllers: [
+    CustomerController,
+    ZoomController,
     HealthController,
     ReadyController,
     PublicController,
@@ -24,6 +29,7 @@ import { CompensationWorker } from "./services/compensation.worker";
     WebhooksController,
   ],
   providers: [
+    ZoomRecoveryWorker,
     BookingService,
     ExpiryWorker,
     CompensationWorker,

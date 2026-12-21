@@ -31,7 +31,7 @@ describe("BookingService", () => {
   beforeAll(async () => {
     await resetDb();
     await prisma.tenant.create({
-      data: { name: "Acme", slug: "acme", status: "active" }
+      data: { name: "Acme", slug: "acme", status: "active", public_timezone:"UTC", public_business_hours:{slot_minutes:60,max_days_ahead:30,weekly:{sat:{open:"09:00",close:"18:00"},sun:{open:"09:00",close:"18:00"}}}, public_booking_enabled: true }
     });
     const tenant = await prisma.tenant.findUnique({ where: { slug: "acme" } });
     await prisma.salesperson.create({
@@ -66,8 +66,8 @@ describe("BookingService", () => {
   test("hold idempotency and slot conflict", async () => {
     const tenant = await prisma.tenant.findUnique({ where: { slug: "acme" } });
     const salesperson = await prisma.salesperson.findFirst({ where: { tenant_id: tenant!.id } });
-    const start = DateTime.utc().plus({ hours: 2 }).toISO();
-    const end = DateTime.utc().plus({ hours: 3 }).toISO();
+    const start = DateTime.utc().startOf("day").plus({ hours: 59 }).toISO();
+    const end = DateTime.utc().startOf("day").plus({ hours: 60 }).toISO();
 
     const first = await service.createHold(
       "acme",
@@ -110,8 +110,8 @@ describe("BookingService", () => {
   test("confirm saga happy path and graph failure compensation", async () => {
     const tenant = await prisma.tenant.findUnique({ where: { slug: "acme" } });
     const salesperson = await prisma.salesperson.findFirst({ where: { tenant_id: tenant!.id } });
-    const start = DateTime.utc().plus({ hours: 4 }).toISO();
-    const end = DateTime.utc().plus({ hours: 5 }).toISO();
+    const start = DateTime.utc().startOf("day").plus({ hours: 61 }).toISO();
+    const end = DateTime.utc().startOf("day").plus({ hours: 62 }).toISO();
 
     process.env.GRAPH_ENABLED = "1";
     const booking = await service.createHold(
@@ -137,8 +137,8 @@ describe("BookingService", () => {
       "acme",
       {
         salesperson_id: salesperson!.id,
-        start_at: DateTime.utc().plus({ hours: 6 }).toISO()!,
-        end_at: DateTime.utc().plus({ hours: 7 }).toISO()!,
+        start_at: DateTime.utc().startOf("day").plus({ hours: 63 }).toISO()!,
+        end_at: DateTime.utc().startOf("day").plus({ hours: 64 }).toISO()!,
         customer: { email: "fail@example.com" }
       },
       "idem-4"
@@ -183,8 +183,8 @@ describe("BookingService", () => {
       "acme",
       {
         salesperson_id: salesperson!.id,
-        start_at: DateTime.utc().plus({ hours: 9 }).toISO()!,
-        end_at: DateTime.utc().plus({ hours: 10 }).toISO()!,
+        start_at: DateTime.utc().startOf("day").plus({ hours: 82 }).toISO()!,
+        end_at: DateTime.utc().startOf("day").plus({ hours: 83 }).toISO()!,
         customer: { email: "links@example.com" }
       },
       "idem-links-hold"
@@ -252,8 +252,8 @@ describe("BookingService", () => {
     const first = await service.createHold(
       "acme",
       {
-        start_at: DateTime.utc().plus({ hours: 26 }).toISO()!,
-        end_at: DateTime.utc().plus({ hours: 27 }).toISO()!,
+        start_at: DateTime.utc().startOf("day").plus({ hours: 131 }).toISO()!,
+        end_at: DateTime.utc().startOf("day").plus({ hours: 132 }).toISO()!,
         booking_mode: "online",
         public_notes: "RR note one",
         customer: { email: "rr1@example.com", name: "RR One" }
@@ -263,8 +263,8 @@ describe("BookingService", () => {
     const second = await service.createHold(
       "acme",
       {
-        start_at: DateTime.utc().plus({ hours: 28 }).toISO()!,
-        end_at: DateTime.utc().plus({ hours: 29 }).toISO()!,
+        start_at: DateTime.utc().startOf("day").plus({ hours: 133 }).toISO()!,
+        end_at: DateTime.utc().startOf("day").plus({ hours: 134 }).toISO()!,
         booking_mode: "offline",
         public_notes: "RR note two",
         customer: { email: "rr2@example.com", name: "RR Two" }
@@ -306,8 +306,8 @@ describe("BookingService", () => {
       where: { tenant_id: tenant!.id, active: true },
       orderBy: { display_name: "asc" }
     });
-    const start = DateTime.utc().plus({ hours: 60 }).toJSDate();
-    const end = DateTime.utc().plus({ hours: 61 }).toJSDate();
+    const start = DateTime.utc().startOf("day").plus({ hours: 181 }).toJSDate();
+    const end = DateTime.utc().startOf("day").plus({ hours: 182 }).toJSDate();
 
     const customer = await prisma.customer.upsert({
       where: { tenant_id_email: { tenant_id: tenant!.id, email: "busy@example.com" } },
@@ -419,7 +419,6 @@ describe("BookingService", () => {
       }
     });
 
-    (service as any).availabilityCache.clear();
     const union = await service.getAvailability("acme", undefined, date);
     expect(union.some((s) => s.start_at_utc === DateTime.fromJSDate(slot1Start, { zone: "utc" }).toISO())).toBeTruthy();
     expect(union.some((s) => s.start_at_utc === DateTime.fromJSDate(slot2Start, { zone: "utc" }).toISO())).toBeTruthy();

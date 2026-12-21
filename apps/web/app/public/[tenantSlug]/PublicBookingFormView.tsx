@@ -52,7 +52,7 @@ export default function PublicBookingFormView({
             </div>
             <div>
               <p className="text-xs text-slate-500">ポリシー</p>
-              <p className="text-sm text-slate-700">確認メール内リンクを開くと予約が確定します。直前変更やキャンセルには制限があります。</p>
+              <p className="text-sm text-slate-700">確認メール内のリンクを開き、確定ボタンを押してください。直前変更やキャンセルには制限があります。</p>
             </div>
           </div>
         </aside>

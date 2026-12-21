@@ -26,16 +26,13 @@ export type GraphSendMailInput = {
   body: string;
 };
 export type GraphEventDetails = { eventId: string; startUtc: string; endUtc: string; etag: string };
-export type GraphSubscriptionInput = { resource: string; expirationUtc: string; clientState?: string };
+export type GraphSubscriptionInput = { resource: string; expirationUtc: string; clientState: string };
 export type GraphSubscriptionResult = { subscriptionId: string; expiresAtUtc: string };
 
 type TokenCacheEntry = { accessToken: string; expiresAtMs: number };
-type ScheduleEmailCacheEntry = { email: string; expiresAtMs: number };
 
 export class GraphClient {
   private tokenCache = new Map<string, TokenCacheEntry>();
-  private scheduleEmailCache = new Map<string, ScheduleEmailCacheEntry>();
-  private readonly scheduleEmailTtlMs = 24 * 60 * 60 * 1000;
 
   private graphBase() {
     return "https://graph.microsoft.com/v1.0";
@@ -64,14 +61,12 @@ export class GraphClient {
     form.set("grant_type", "client_credentials");
 
     const res = await fetch(tokenUrl, {
+      signal: AbortSignal.timeout(10000),
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: form.toString()
     });
-    if (!res.ok) {
-      const txt = await res.text().catch(() => "");
-      throw new Error(`Graph token failed: ${res.status} ${txt}`);
-    }
+    if (!res.ok) throw new GraphFailure(res.status,Number(res.headers.get("retry-after")));
 
     const json = (await res.json()) as { access_token: string; expires_in: number };
     const expiresAtMs = now + Math.max(0, (json.expires_in || 3600) * 1000);
@@ -88,7 +83,7 @@ export class GraphClient {
     if (init?.body && !headers.has("Content-Type")) {
       headers.set("Content-Type", "application/json");
     }
-    const res = await fetch(url, { ...init, headers });
+    const res = await fetch(url, { signal:AbortSignal.timeout(12000), ...init, headers });
     return res;
   }
 
@@ -111,18 +106,11 @@ export class GraphClient {
   }
 
   private async resolveScheduleEmail(m365TenantId: string, userId: string): Promise<string | null> {
-    const cacheKey = `${m365TenantId}:${userId}`;
-    const cached = this.scheduleEmailCache.get(cacheKey);
-    const now = Date.now();
-    if (cached && cached.expiresAtMs > now) {
-      return cached.email;
-    }
-
     try {
       const res = await this.graphFetch(
         m365TenantId,
         `/users/${encodeURIComponent(userId)}?$select=mail,userPrincipalName`,
-        { method: "GET" }
+        { method: "GET", signal: AbortSignal.timeout(10000) }
       );
       if (!res.ok) {
         const txt = await res.text().catch(() => "");
@@ -135,17 +123,9 @@ export class GraphClient {
         throw new Error("mail and userPrincipalName are empty");
       }
 
-      this.scheduleEmailCache.set(cacheKey, {
-        email: scheduleEmail,
-        expiresAtMs: now + this.scheduleEmailTtlMs
-      });
       return scheduleEmail;
-    } catch (err) {
-      log("warn", "graph_schedule_email_resolve_failed", {
-        tenantId: m365TenantId,
-        userId,
-        err: err instanceof Error ? err.message : String(err)
-      });
+    } catch {
+      log("warn", "graph_schedule_email_resolve_failed");
       return null;
     }
   }
@@ -162,26 +142,7 @@ export class GraphClient {
     }
 
     const scheduleEmail = await this.resolveScheduleEmail(m365TenantId, userId);
-    if (process.env.GRAPH_BUSY_DEBUG === "1") {
-      log("info", "graph_busy_getSchedule_inputs", {
-        m365TenantId,
-        userId,
-        scheduleEmail,
-        startUtcIso,
-        endUtcIso
-      });
-    }
-     if (!scheduleEmail) {
-      if (process.env.GRAPH_BUSY_DEBUG === "1") {
-        log("warn", "graph_busy_schedule_email_missing_treat_as_busy", {
-          m365TenantId,
-          userId,
-          startUtcIso,
-          endUtcIso
-        });
-      }
-      return [];
-    }
+    if (!scheduleEmail) throw new Error("Calendar address unavailable");
 
     const body = {
       schedules: [scheduleEmail],
@@ -189,35 +150,18 @@ export class GraphClient {
       endTime: { dateTime: this.isoNoZ(endUtcIso), timeZone: "UTC" },
       availabilityViewInterval: 60
     };
-    if (process.env.GRAPH_BUSY_DEBUG === "1") {
-      log("info", "graph_busy_getSchedule_request", {
-        userId,
-        scheduleEmail,
-        body
-      });
-    }
-
     const res = await this.graphFetch(m365TenantId, `/users/${encodeURIComponent(userId)}/calendar/getSchedule`, {
+      signal: AbortSignal.timeout(10000),
       method: "POST",
       body: JSON.stringify(body)
     });
-    if (process.env.GRAPH_BUSY_DEBUG === "1") {
-      const txt = await res.clone().text().catch(() => "");
-      log("info", "graph_busy_getSchedule_response", {
-        status: res.status,
-        bodyHead: txt.slice(0, 2000)
-      });
-    }
-
-    if (!res.ok) {
-      const txt = await res.text().catch(() => "");
-      throw new Error(`getSchedule failed: ${res.status} ${txt}`);
-    }
-
+    if (!res.ok) throw new Error("Calendar unavailable");
     const json = (await res.json()) as any;
     const value = Array.isArray(json?.value) ? json.value : [];
     const first = value[0];
-    const items = Array.isArray(first?.scheduleItems) ? first.scheduleItems : [];
+    if (json?.["@odata.nextLink"] || value.length!==1 || first?.error || !Array.isArray(first?.scheduleItems) ||
+        first.scheduleId?.toLowerCase()!==scheduleEmail.toLowerCase()) throw new Error("Incomplete calendar");
+    const items = first.scheduleItems;
 
     const busy: GraphBusySlot[] = [];
     for (const it of items) {
@@ -225,12 +169,9 @@ export class GraphClient {
       if (status === "free") continue;
       const s = it?.start;
       const e = it?.end;
-      if (!s?.dateTime || !e?.dateTime) continue;
-      const sTz = s?.timeZone || "UTC";
-      const eTz = e?.timeZone || "UTC";
-      const startUtc = DateTime.fromISO(String(s.dateTime), { zone: sTz }).toUTC().toISO();
-      const endUtc = DateTime.fromISO(String(e.dateTime), { zone: eTz }).toUTC().toISO();
-      if (!startUtc || !endUtc) continue;
+      const startUtc = graphUtc(s);
+      const endUtc = graphUtc(e);
+      if (startUtc>=endUtc) throw new Error("Invalid busy interval");
       busy.push({ startUtc, endUtc });
     }
 
@@ -390,24 +331,17 @@ export class GraphClient {
       { method: "GET" }
     );
 
-    if (!res.ok) {
-      const txt = await res.text().catch(() => "");
-      throw new Error(`getEvent failed: ${res.status} ${txt}`);
-    }
+    if (!res.ok) throw new GraphFailure(res.status,Number(res.headers.get("retry-after")));
 
     const json = (await res.json()) as any;
     const start = json?.start;
     const end = json?.end;
-    const startUtc = DateTime.fromISO(String(start?.dateTime || ""), { zone: start?.timeZone || "UTC" })
-      .toUTC()
-      .toISO();
-    const endUtc = DateTime.fromISO(String(end?.dateTime || ""), { zone: end?.timeZone || "UTC" })
-      .toUTC()
-      .toISO();
+    const startUtc = graphUtc(start);
+    const endUtc = graphUtc(end);
     const etag = json?.["@odata.etag"] || "";
 
     return {
-      eventId: String(json?.id || eventId),
+      eventId: String(json?.id || ""),
       startUtc: startUtc || "",
       endUtc: endUtc || "",
       etag: String(etag)
@@ -473,6 +407,22 @@ export class GraphClient {
     }
   }
 
+  async removeSubscription(directory:string,id:string) {
+    if(config.graphMock)return;
+    const r=await this.graphFetch(directory,"/subscriptions/"+encodeURIComponent(id),{method:"DELETE"});
+    if(!r.ok && r.status!==404)throw new GraphFailure(r.status);
+  }
+
+  async calendarIds(directory:string,mailbox:string,start:Date,end:Date) {
+    if(config.graphMock)return [];
+    const query=new URLSearchParams({startDateTime:start.toISOString(),endDateTime:end.toISOString(),"$select":"id","$top":"500"});
+    const res=await this.graphFetch(directory,"/users/"+encodeURIComponent(mailbox)+"/calendarView?"+query);
+    if(!res.ok) throw new GraphFailure(res.status,Number(res.headers.get("retry-after")));
+    const data=await res.json() as {value:{id:string}[];"@odata.nextLink"?:string};
+    if(!Array.isArray(data.value)||data["@odata.nextLink"])throw new Error("Incomplete calendar");
+    return data.value.map(v=>v.id);
+  }
+
   async createSubscription(input: GraphSubscriptionInput): Promise<GraphSubscriptionResult>;
   async createSubscription(m365TenantId: string, input: GraphSubscriptionInput): Promise<GraphSubscriptionResult>;
   async createSubscription(...args: [GraphSubscriptionInput] | [string, GraphSubscriptionInput]): Promise<GraphSubscriptionResult> {
@@ -487,10 +437,12 @@ export class GraphClient {
     }
     if (!m365TenantId) throw new Error("m365TenantId required");
 
+    if(!input.clientState || !config.apiBaseUrl.startsWith("https://")) throw new Error("Invalid subscription configuration");
     const notificationUrl = `${config.apiBaseUrl.replace(/\/$/, "")}/v1/webhooks/graph`;
 
     const payload: any = {
-      changeType: "updated,deleted",
+      changeType: "created,updated,deleted",
+      lifecycleNotificationUrl: notificationUrl,
       notificationUrl,
       resource: input.resource,
       expirationDateTime: input.expirationUtc,
@@ -503,15 +455,12 @@ export class GraphClient {
       body: JSON.stringify(payload)
     });
 
-    if (!res.ok) {
-      const txt = await res.text().catch(() => "");
-      throw new Error(`createSubscription failed: ${res.status} ${txt}`);
-    }
+    if (!res.ok) throw new GraphFailure(res.status,Number(res.headers.get("retry-after")));
 
     const json = (await res.json()) as any;
     return {
       subscriptionId: String(json?.id || ""),
-      expiresAtUtc: String(json?.expirationDateTime || input.expirationUtc)
+      expiresAtUtc: String(json?.expirationDateTime || "")
     };
   }
 
@@ -534,15 +483,12 @@ export class GraphClient {
       body: JSON.stringify(payload)
     });
 
-    if (!res.ok) {
-      const txt = await res.text().catch(() => "");
-      throw new Error(`renewSubscription failed: ${res.status} ${txt}`);
-    }
+    if (!res.ok) throw new GraphFailure(res.status,Number(res.headers.get("retry-after")));
 
     const json = (await res.json()) as any;
     return {
-      subscriptionId: String(json?.id || subscriptionId),
-      expiresAtUtc: String(json?.expirationDateTime || expirationUtc)
+      subscriptionId: String(json?.id || ""),
+      expiresAtUtc: String(json?.expirationDateTime || "")
     };
   }
 }
@@ -554,4 +500,15 @@ function hash(value: string): number {
     h |= 0;
   }
   return Math.abs(h);
+}
+
+function graphUtc(value?:{timeZone:string;dateTime:string}) {
+  if(value?.timeZone!=="UTC" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(value.dateTime)) throw new Error("Expected UTC calendar time");
+  const dt=DateTime.fromISO(value.dateTime,{zone:"utc",setZone:true});
+  if(!dt.isValid || dt.offset!==0) throw new Error("Invalid calendar time");
+  return dt.toUTC().toISO()!;
+}
+
+export class GraphFailure extends Error {
+  constructor(readonly status:number,readonly retrySeconds=0){super("Graph request failed");}
 }

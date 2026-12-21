@@ -1,100 +1,27 @@
-import { redirect } from "next/navigation";
+import { LinkNotice, preview } from "../LinkAction";
+import { ActionForm } from "../ActionForm";
 import { classifyPublicApiError, messageFromErrorCode } from "../errors";
 import { formatDateCaptionJst, formatSlotDateTimeJst, formatSlotTimeRangeJst, todayJstYmd } from "../formatters";
 import {
-  buildPathWithQuery,
   createIdempotencyKey,
-  normalizeText,
   normalizeYmd,
-  parseSlotFromFormData,
   readSearchParam
 } from "../helpers";
 import {
   fetchAvailabilityServer,
-  parseReschedule,
-  parseSlots,
-  rescheduleBookingServer
+  parseSlots
 } from "../publicBookingApi";
 import type { Slot } from "../types";
 
 export const dynamic = "force-dynamic";
 
 type ReschedulePageProps = {
-  params: { tenantSlug: string };
-  searchParams?: Record<string, string | string[] | undefined>;
+  params: Promise<{ tenantSlug: string }>;
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
 };
 
-async function submitRescheduleAction(tenantSlug: string, formData: FormData) {
-  "use server";
-
-  const basePath = `/public/${encodeURIComponent(tenantSlug)}/reschedule`;
-
-  const token = normalizeText(formData.get("token"), 2048);
-  const bookingId = normalizeText(formData.get("booking_id"), 128);
-  const date = normalizeYmd(normalizeText(formData.get("date"), 10), todayJstYmd());
-  const selectedSlot = parseSlotFromFormData(formData);
-
-  if (!token || !bookingId) {
-    redirect(
-      buildPathWithQuery(basePath, {
-        status: "reschedule_error",
-        error: "invalid_link"
-      })
-    );
-  }
-
-  if (!selectedSlot) {
-    redirect(
-      buildPathWithQuery(basePath, {
-        token,
-        booking_id: bookingId,
-        date,
-        status: "reschedule_error",
-        error: "invalid_input"
-      })
-    );
-  }
-
-  try {
-    const { res, text } = await rescheduleBookingServer(
-      tenantSlug,
-      bookingId,
-      token,
-      selectedSlot as Slot,
-      createIdempotencyKey("reschedule")
-    );
-
-    if (!res.ok) {
-      const classified = classifyPublicApiError(res.status, text, "reschedule");
-      redirect(
-        buildPathWithQuery(basePath, {
-          token,
-          booking_id: bookingId,
-          date,
-          status: "reschedule_error",
-          error: classified.code
-        })
-      );
-    }
-
-    parseReschedule(text);
-
-    redirect(buildPathWithQuery(basePath, { status: "reschedule_success" }));
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    redirect(
-      buildPathWithQuery(basePath, {
-        token,
-        booking_id: bookingId,
-        date,
-        status: "reschedule_error",
-        error: message.includes("APP_URL") ? "config_error" : "request_failed"
-      })
-    );
-  }
-}
-
-export default async function ReschedulePage({ params, searchParams }: ReschedulePageProps) {
+export default async function ReschedulePage(props: ReschedulePageProps) {
+  const [params, searchParams] = await Promise.all([props.params, props.searchParams]);
   const token = readSearchParam(searchParams?.token).trim();
   const bookingId = readSearchParam(searchParams?.booking_id).trim();
   const date = normalizeYmd(readSearchParam(searchParams?.date), todayJstYmd());
@@ -119,19 +46,12 @@ export default async function ReschedulePage({ params, searchParams }: Reschedul
     );
   }
 
-  if (!token || !bookingId) {
-    return (
-      <main className="mx-auto max-w-2xl px-4 py-10">
-        <div className="rounded-2xl border border-rose-300 bg-white p-6 space-y-4">
-          <h1 className="text-xl font-bold text-slate-900">変更リンクが無効です</h1>
-          <p className="text-sm text-slate-700">メール内の最新リンクから再度お試しください。</p>
-          <a className="inline-flex h-11 items-center rounded-xl bg-slate-900 px-4 text-sm font-semibold text-white" href={backPath}>
-            予約ページへ戻る
-          </a>
-        </div>
-      </main>
-    );
+  if (status === "reschedule_error") {
+    return <main><h1>日程変更の結果を確認してください</h1><p role="alert">{messageFromErrorCode(errorCode, "reschedule")}</p>
+      <p>元のメールから予約状況を確認し、必要に応じて再度お試しください。</p></main>;
   }
+  const info = await preview(params.tenantSlug, "reschedule", token, bookingId);
+  if (info.state !== "ready") return <main><h1>日程変更</h1><LinkNotice state={info.state} slug={params.tenantSlug} token={token}/></main>;
 
   let slots: Slot[] = [];
   let availabilityError = "";
@@ -151,21 +71,14 @@ export default async function ReschedulePage({ params, searchParams }: Reschedul
       : messageFromErrorCode("request_failed", "reschedule");
   }
 
-  const action = submitRescheduleAction.bind(null, params.tenantSlug);
-
   return (
     <main className="mx-auto max-w-3xl px-4 py-8">
       <section className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 space-y-5">
         <header className="space-y-1">
           <h1 className="text-xl font-bold text-slate-900">日程変更</h1>
+          <p>現在の予約日時：{formatSlotDateTimeJst(info.start!)}（日本時間）</p>
           <p className="text-sm text-slate-600">日付と時間枠を選択して、変更を実行してください。</p>
         </header>
-
-        {status === "reschedule_error" ? (
-          <p className="rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-700">
-            {messageFromErrorCode(errorCode || "unknown", "reschedule")}
-          </p>
-        ) : null}
 
         {availabilityError ? (
           <p className="rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-700">{availabilityError}</p>
@@ -192,7 +105,9 @@ export default async function ReschedulePage({ params, searchParams }: Reschedul
 
         <p className="text-xs text-slate-500">表示中: {formatDateCaptionJst(date)}</p>
 
-        <form action={action} className="space-y-4">
+        <ActionForm action={backPath + "/operate"} label="この枠へ変更する" disabled={slots.length === 0}>
+          <input type="hidden" name="action" value="reschedule"/>
+          <input type="hidden" name="attempt" value={createIdempotencyKey("move")}/>
           <input type="hidden" name="token" value={token} readOnly />
           <input type="hidden" name="booking_id" value={bookingId} readOnly />
           <input type="hidden" name="date" value={date} readOnly />
@@ -226,16 +141,7 @@ export default async function ReschedulePage({ params, searchParams }: Reschedul
             </p>
           ) : null}
 
-          <div className="sticky bottom-0 rounded-xl border border-slate-200 bg-white/95 p-3 backdrop-blur">
-            <button
-              type="submit"
-              className="h-12 w-full rounded-xl bg-slate-900 px-4 text-base font-semibold text-white"
-              disabled={slots.length === 0}
-            >
-              この枠へ変更する
-            </button>
-          </div>
-        </form>
+        </ActionForm>
       </section>
     </main>
   );

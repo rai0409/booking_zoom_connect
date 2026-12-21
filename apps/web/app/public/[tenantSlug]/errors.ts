@@ -49,7 +49,7 @@ function mapErrorCodeToMessage(errorCode: PublicErrorCode, context: PublicErrorC
     case "slot_unavailable":
       return context === "availability"
         ? "空き枠情報を更新してください。"
-        : "選択した時間枠は利用できません。別の時間枠を選択してください。";
+        : "選択した時間枠は利用できません。空き枠を再取得し、別の時間枠を選択してください。";
     case "already_processed":
       return "同じ操作が短時間に重複しました。少し待ってから再試行してください。";
     case "config_error":
@@ -78,6 +78,8 @@ function mapKnownApiCode(code: string): PublicErrorCode | null {
     case "TOKEN_EXPIRED":
     case "EXPIRED":
       return "expired";
+    case "INVALID_SLOT": return "invalid_input";
+    case "CALENDAR_UNAVAILABLE": return "request_failed";
     case "SLOT_UNAVAILABLE":
     case "SLOT_ALREADY_TAKEN":
       return "slot_unavailable";

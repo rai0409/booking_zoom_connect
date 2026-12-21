@@ -8,7 +8,8 @@ type Check = { ok: boolean; detail?: string };
 
 function csv(name: string, fallback: string) {
   const v = (process.env[name] ?? fallback).trim();
-  return v ? v.split(",").map((s) => s.trim()).filter(Boolean) : [];
+  const configured = v.split(",").map(s => s.trim()).filter(Boolean);
+  return process.env.NODE_ENV === "production" ? [...new Set([...fallback.split(","), ...configured])] : configured;
 }
 
 @Injectable()

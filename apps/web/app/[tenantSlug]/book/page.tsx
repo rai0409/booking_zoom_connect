@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { use, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { DateTime } from "luxon";
 
@@ -12,10 +12,10 @@ type HoldResponse = {
   end_at_utc: string;
 };
 
-type VerifyResponse = { status: string; token?: string };
 type ErrorResponse = { message?: string };
 
-export default function BookingPage({ params }: { params: { tenantSlug: string } }) {
+export default function BookingPage(props: { params: Promise<{ tenantSlug: string }> }) {
+  const params = use(props.params);
   const searchParams = useSearchParams();
   const salespersonId = searchParams.get("salesperson") || "";
   const todayJst = DateTime.now().setZone("Asia/Tokyo").toFormat("yyyy-LL-dd");
@@ -31,7 +31,6 @@ export default function BookingPage({ params }: { params: { tenantSlug: string }
   const [submitting, setSubmitting] = useState(false);
   const [awaitingEmail, setAwaitingEmail] = useState(false);
   const [error, setError] = useState("");
-  const [verifyUrl, setVerifyUrl] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -91,7 +90,6 @@ export default function BookingPage({ params }: { params: { tenantSlug: string }
 
     setSubmitting(true);
     setAwaitingEmail(false);
-    setVerifyUrl(null);
     setError("");
 
     let hold: HoldResponse;
@@ -140,19 +138,12 @@ export default function BookingPage({ params }: { params: { tenantSlug: string }
         },
         body: JSON.stringify({ booking_id: hold.id })
       });
-      const verifyText = await verifyRes.text();
       if (!verifyRes.ok) {
         setError("確認メールの送信に失敗しました。再試行してください。");
         setSubmitting(false);
         return;
       }
 
-      const verify = JSON.parse(verifyText) as VerifyResponse;
-      setVerifyUrl(
-        process.env.NODE_ENV !== "production" && verify.token
-          ? `/public/${encodeURIComponent(params.tenantSlug)}?token=${encodeURIComponent(verify.token)}`
-          : null
-      );
       setAwaitingEmail(true);
     } catch {
       setError("確認メールの送信に失敗しました。再試行してください。");
@@ -164,19 +155,10 @@ export default function BookingPage({ params }: { params: { tenantSlug: string }
   if (awaitingEmail) {
     return (
       <main className="mx-auto max-w-2xl p-6 space-y-6">
-        <h1 className="text-2xl font-semibold">確認メールを送信しました</h1>
+        <h1 className="text-2xl font-semibold">確認メールの送信を受け付けました</h1>
         <p className="rounded border p-3 text-sm">
-          メールのリンクをクリックすると予約が確定します。届かない場合は迷惑メールフォルダもご確認ください。
+          メール内のリンクを開き、確定ボタンを押してください。届かない場合は迷惑メールフォルダもご確認ください。
         </p>
-        <p className="rounded border p-3 text-sm">メール内リンクをクリックするとこのページで確定します</p>
-        {verifyUrl ? (
-          <p className="rounded border p-3 text-sm">
-            Dev verify link:{" "}
-            <a className="underline" href={verifyUrl}>
-              {verifyUrl}
-            </a>
-          </p>
-        ) : null}
       </main>
     );
   }

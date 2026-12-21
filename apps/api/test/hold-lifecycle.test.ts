@@ -32,9 +32,7 @@ async function seedTenantAndSalesperson() {
     data: {
       slug: `t-${Date.now()}`,
       name: "Test Tenant",
-      public_booking_enabled: true,
-      // 任意：テストの安定化（デフォルトでもOK）
-      public_timezone: "Asia/Tokyo",
+      public_timezone:"UTC", public_business_hours:{slot_minutes:60,max_days_ahead:30,weekly:{sat:{open:"09:00",close:"18:00"},sun:{open:"09:00",close:"18:00"}}}, public_booking_enabled: true,
       status: "active"
     }
   });
@@ -73,8 +71,8 @@ describe("hold lifecycle invariants", () => {
   test("confirm removes hold (no hold residue after confirm)", async () => {
     const { tenant, salesperson } = await seedTenantAndSalesperson();
 
-    const start = new Date(Date.now() + 60 * 60 * 1000).toISOString();
-    const end = new Date(Date.now() + 90 * 60 * 1000).toISOString();
+    const start = new Date(new Date().setUTCHours(34,0,0,0)).toISOString();
+    const end = new Date(new Date().setUTCHours(35,0,0,0)).toISOString();
 
     const holdPayload: any = {
       salesperson_id: salesperson?.id, // 実装により必須
@@ -104,8 +102,8 @@ describe("hold lifecycle invariants", () => {
   test("expireHolds removes expired holds and updates booking status", async () => {
     const { tenant, salesperson } = await seedTenantAndSalesperson();
 
-    const start = new Date(Date.now() + 60 * 60 * 1000).toISOString();
-    const end = new Date(Date.now() + 90 * 60 * 1000).toISOString();
+    const start = new Date(new Date().setUTCHours(34,0,0,0)).toISOString();
+    const end = new Date(new Date().setUTCHours(35,0,0,0)).toISOString();
 
     const holdPayload: any = {
       salesperson_id: salesperson?.id,
@@ -142,8 +140,8 @@ describe("hold lifecycle invariants", () => {
   test("slot conflict returns 409 (Conflict) and does not create extra holds", async () => {
     const { tenant, salesperson } = await seedTenantAndSalesperson();
 
-    const start = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
-    const end = new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString();
+    const start = new Date(new Date().setUTCHours(34,0,0,0)).toISOString();
+    const end = new Date(new Date().setUTCHours(35,0,0,0)).toISOString();
 
     const payload: any = {
       salesperson_id: salesperson?.id,

@@ -1,3 +1,6 @@
+import {activeOccupancy,parseBusinessHours,buildAvailabilityContext,slotOverlapsBusy} from "./slot-policy";
+import { slotTransaction } from "./slot-lock";
+import { ServiceUnavailableException } from "@nestjs/common";
 import { Injectable, BadRequestException, ConflictException, ForbiddenException, NotFoundException, UnauthorizedException } from "@nestjs/common";
 import { Prisma, BookingStatus } from "@prisma/client";
 import { GraphClient } from "../clients/graph.client";
@@ -6,32 +9,30 @@ import { GraphMailSender } from "../mail/graph-mail-sender";
 import { MailSender } from "../mail/mail-sender";
 import { ZoomClient } from "../clients/zoom.client";
 import { prisma } from "../prisma";
-import { parseIsoToUtc, utcNow, toIsoUtc, dateFromYmdLocal } from "../utils/time";
-import { signBookingToken, verifyBookingToken, decodeBookingTokenUnsafe, TokenPurpose } from "../utils/jwt";
+import { parseIsoToUtc, utcNow, toIsoUtc } from "../utils/time";
+import { signBookingToken, verifyBookingToken, TokenPurpose } from "../utils/jwt";
 import { DateTime } from "luxon";
 import { log } from "../utils/logger";
-import { randomBytes } from "crypto";
+import { randomUUID, createHash } from "node:crypto";
 
-const DEFAULT_HOLD_TTL_MINUTES_DEV = 30;
-const DEFAULT_HOLD_TTL_MINUTES_PROD = 20;
+function fingerprint(parts: unknown[]): string {
+  return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+}
+
+const CALENDAR_MAX_AGE_MS = 15_000;
 const CANCEL_DEADLINE_HOURS = 24;
+const bookingUuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+type ActionReceipt = {
+  status:string; booking_id:string; start_at_utc:string;
+  old_start_at_utc?:string; old_end_at_utc?:string; new_start_at_utc?:string; new_end_at_utc?:string;
+};
 
 type AvailabilitySlot = { start_at_utc: string; end_at_utc: string };
 type BusySlot = { startUtc: string; endUtc: string };
 type BookingMode = "online" | "offline";
-type AvailabilityContext = {
-  tzForAvailability: string;
-  bufferMinutes: number;
-  dayOpen: DateTime;
-  dayEnd: DateTime;
-  slots: AvailabilitySlot[];
-  dayStartUtc: Date;
-  dayEndUtc: Date;
-};
-
 type PublicHoldResponse = {
   booking_id: string;
-  public_confirm_token: string;
   id: string;
   status: BookingStatus;
   start_at_utc: string;
@@ -59,7 +60,7 @@ const AVAIL_DEBUG_SALESPERSON_ID = "63d22e6c-1ab3-4306-a9b2-dac9767fa528";
 const AVAIL_DEBUG_DATE = "2026-03-16";
 
 function shouldDebugAvailability(params: { salespersonId?: string | null; date: string }) {
-  return params.salespersonId === AVAIL_DEBUG_SALESPERSON_ID && params.date === AVAIL_DEBUG_DATE;
+  return !config.security.production && params.salespersonId === AVAIL_DEBUG_SALESPERSON_ID && params.date === AVAIL_DEBUG_DATE;
 }
 
 function logAvailabilityDebug(tag: string, meta: Record<string, unknown>) {
@@ -79,21 +80,7 @@ export class BookingService {
   private graph = new GraphClient();
   private zoom = new ZoomClient();
   private mailSender: MailSender = new GraphMailSender(this.graph);
-  private availabilityCache = new Map<string, { expiresAt: number; slots: AvailabilitySlot[] }>();
-  private readonly holdTtlMinutes = this.resolveHoldTtlMinutes();
-  private static readonly UNION_SCOPE = "__union__";
-
-  private resolveHoldTtlMinutes(): number {
-    const envTtlRaw = process.env.HOLD_TTL_MINUTES;
-    if (envTtlRaw) {
-      const parsed = Number(envTtlRaw);
-      if (Number.isFinite(parsed) && parsed >= 1) {
-        return Math.floor(parsed);
-      }
-    }
-    return config.nodeEnv === "production" ? DEFAULT_HOLD_TTL_MINUTES_PROD : DEFAULT_HOLD_TTL_MINUTES_DEV;
-  }
-
+  private readonly holdTtlMinutes = config.security.holdTtlMinutes;
   private calcHoldExpiresAtUtc(nowUtc: Date): Date {
     return DateTime.fromJSDate(nowUtc, { zone: "utc" }).plus({ minutes: this.holdTtlMinutes }).toUTC().toJSDate();
   }
@@ -178,7 +165,7 @@ export class BookingService {
 
   private buildCustomerActionLinks(tenantSlug: string, bookingId: string, tenantId: string, startAtUtc: Date) {
     const exp = Math.floor(DateTime.fromJSDate(startAtUtc, { zone: "utc" }).toSeconds());
-    const now = Date.now();
+    const now = exp;
     const cancelToken = this.issueToken(bookingId, tenantId, "cancel", exp, `cancel-${bookingId}-${now}`);
     const rescheduleToken = this.issueToken(bookingId, tenantId, "reschedule", exp, `reschedule-${bookingId}-${now}`);
     return {
@@ -293,28 +280,6 @@ export class BookingService {
     return oneLine ? oneLine.slice(0, 500) : null;
   }
 
-  private generatePublicConfirmToken() {
-    return randomBytes(16).toString("hex");
-  }
-
-  private async readPublicConfirmToken(client: any, bookingId: string): Promise<string | null> {
-    const rows = await client.$queryRaw<Array<{ public_confirm_token: string | null }>>`
-      SELECT "public_confirm_token"
-      FROM "bookings"
-      WHERE "id" = ${bookingId}::uuid
-      LIMIT 1
-    `;
-    return rows[0]?.public_confirm_token ?? null;
-  }
-
-  private async writePublicConfirmToken(client: any, bookingId: string, token: string | null) {
-    await client.$executeRaw`
-      UPDATE "bookings"
-      SET "public_confirm_token" = ${token}
-      WHERE "id" = ${bookingId}::uuid
-    `;
-  }
-
   private async ensureGraphEventForConfirmedBookingBestEffort(params: {
     tenantSlug: string;
     tenant: { id: string; m365_tenant_id: string | null };
@@ -386,7 +351,7 @@ export class BookingService {
         graph_event: true
       }
     });
-    if (!booking || !booking.customer || !booking.salesperson) return;
+    if (!booking || booking.status !== "confirmed" || !booking.customer || !booking.salesperson) return;
 
     await this.ensureGraphEventForConfirmedBookingBestEffort({
       tenantSlug,
@@ -428,140 +393,6 @@ export class BookingService {
     return Math.max(1, Math.min(500, parsed));
   }
 
-  private availabilityCacheKey(tenantId: string, scope: string, ymd: string) {
-    return `${tenantId}:${scope}:${ymd}`;
-  }
-
-  private invalidateAvailabilityCacheForStart(tenantId: string, salespersonId: string, timezone: string, startAtUtc: Date) {
-    const derivedDateLocal = DateTime.fromJSDate(startAtUtc, { zone: "utc" }).setZone(timezone).toFormat("yyyy-LL-dd");
-    const derivedDateUtc = DateTime.fromJSDate(startAtUtc, { zone: "utc" }).toFormat("yyyy-LL-dd");
-    const keys = [
-      this.availabilityCacheKey(tenantId, salespersonId, derivedDateLocal),
-      this.availabilityCacheKey(tenantId, BookingService.UNION_SCOPE, derivedDateLocal)
-    ];
-    keys.forEach((key) => this.availabilityCache.delete(key));
-    if (shouldDebugAvailability({ salespersonId, date: derivedDateLocal })) {
-      logAvailabilityDebug("availability_debug_cache", {
-        phase: "invalidate",
-        keys,
-        salespersonId,
-        startAtUtc: toIsoUtc(startAtUtc),
-        derivedDateLocal,
-        derivedDateUtc
-      });
-    }
-    return keys;
-  }
-
-  private parseBusinessHours(tenant: { public_business_hours: Prisma.JsonValue | null }) {
-    const cfg = (tenant.public_business_hours || {}) as any;
-    const slotMinutes = Number(cfg.slot_minutes ?? 60);
-    const leadTimeMinutes = Number(cfg.lead_time_minutes ?? 0);
-    const bufferMinutes = Number(cfg.buffer_minutes ?? 10);
-    const maxDaysAhead = Number(cfg.max_days_ahead ?? 7);
-    const closedDates: string[] = Array.isArray(cfg.closed_dates) ? cfg.closed_dates : [];
-
-    const defaultWeekly: Record<string, any> = {
-      mon: { open: "09:00", close: "18:00", breaks: [] },
-      tue: { open: "09:00", close: "18:00", breaks: [] },
-      wed: { open: "09:00", close: "18:00", breaks: [] },
-      thu: { open: "09:00", close: "18:00", breaks: [] },
-      fri: { open: "09:00", close: "18:00", breaks: [] },
-      sat: null,
-      sun: null
-    };
-
-    const weekly = {
-      ...defaultWeekly,
-      ...((cfg.weekly || {}) as Record<string, any>)
-    };
-
-    return { slotMinutes, leadTimeMinutes, bufferMinutes, maxDaysAhead, closedDates, weekly };
-  }
-
-  private parseHm(hm: string, fallback: number) {
-    if (!hm || typeof hm !== "string") return fallback;
-    const m = hm.match(/^([01]?\d|2[0-3]):([0-5]\d)$/);
-    if (!m) return fallback;
-    return Number(m[1]) * 60 + Number(m[2]);
-  }
-
-  private buildAvailabilityContext(
-    tenant: { public_business_hours: Prisma.JsonValue | null },
-    date: string,
-    tzForAvailability: string
-  ): AvailabilityContext | null {
-    const dayStart = dateFromYmdLocal(date, tzForAvailability);
-    const { slotMinutes, leadTimeMinutes, bufferMinutes, maxDaysAhead, closedDates, weekly } = this.parseBusinessHours(tenant);
-
-    const todayLocal = DateTime.utc().setZone(tzForAvailability).startOf("day");
-    const targetLocal = dayStart.startOf("day");
-    if (targetLocal < todayLocal) return null;
-    if (targetLocal > todayLocal.plus({ days: maxDaysAhead })) return null;
-    if (closedDates.includes(date)) return null;
-
-    const weekdayKey = targetLocal.toFormat("ccc").toLowerCase();
-    const dayCfg = weekly[weekdayKey];
-
-    if (!dayCfg || dayCfg.closed === true) return null;
-
-    const openMin = this.parseHm(dayCfg?.open, 9 * 60);
-    const closeMin = this.parseHm(dayCfg?.close, 18 * 60);
-    if (closeMin <= openMin) return null;
-
-    const breaks = Array.isArray(dayCfg?.breaks) ? dayCfg.breaks : [];
-    const breakRanges = breaks
-      .map((b: any) => ({
-        startMin: this.parseHm(b?.start, -1),
-        endMin: this.parseHm(b?.end, -1)
-      }))
-      .filter((r: any) => r.startMin >= 0 && r.endMin > r.startMin);
-
-    const dayOpen = targetLocal.set({ hour: Math.floor(openMin / 60), minute: openMin % 60, second: 0, millisecond: 0 });
-    const dayEnd = targetLocal.set({ hour: Math.floor(closeMin / 60), minute: closeMin % 60, second: 0, millisecond: 0 });
-    const leadCutoffUtc = DateTime.utc().plus({ minutes: leadTimeMinutes });
-
-    const slots: AvailabilitySlot[] = [];
-    let cursor = dayOpen;
-    while (cursor.plus({ minutes: slotMinutes }) <= dayEnd) {
-      const end = cursor.plus({ minutes: slotMinutes });
-      const startMinLocal = cursor.hour * 60 + cursor.minute;
-      const endMinLocal = end.hour * 60 + end.minute;
-      const overlapsBreak = breakRanges.some((r: any) => startMinLocal < r.endMin && endMinLocal > r.startMin);
-      if (!overlapsBreak) {
-        const startUtc = cursor.toUTC();
-        if (startUtc >= leadCutoffUtc) {
-          slots.push({
-            start_at_utc: startUtc.toISO() || "",
-            end_at_utc: end.toUTC().toISO() || ""
-          });
-        }
-      }
-      cursor = end;
-    }
-
-    return {
-      tzForAvailability,
-      bufferMinutes,
-      dayOpen,
-      dayEnd,
-      slots,
-      dayStartUtc: dayOpen.toUTC().toJSDate(),
-      dayEndUtc: dayEnd.toUTC().toJSDate()
-    };
-  }
-
-  private slotOverlapsBusy(slot: AvailabilitySlot, busy: BusySlot[], bufferMinutes: number) {
-    const start = DateTime.fromISO(slot.start_at_utc, { zone: "utc" });
-    const end = DateTime.fromISO(slot.end_at_utc, { zone: "utc" });
-    return busy.some((b) => {
-      const bStart = DateTime.fromISO(b.startUtc, { zone: "utc" }).minus({ minutes: bufferMinutes });
-      const bEnd = DateTime.fromISO(b.endUtc, { zone: "utc" }).plus({ minutes: bufferMinutes });
-      return start < bEnd && end > bStart;
-    });
-  }
-
-
   // ---- Public boundary (tenant gate) ----
   private async getPublicTenantOrThrow(tenantSlug: string) {
     const tenant = await prisma.tenant.findUnique({
@@ -586,7 +417,7 @@ export class BookingService {
         date,
         err: error instanceof Error ? error.message : String(error)
       });
-      return [];
+      throw error;
     }
   }
 
@@ -614,14 +445,8 @@ export class BookingService {
   ): Promise<PublicHoldResponse> {
     await this.getPublicTenantOrThrow(tenantSlug);
     const booking = await this.createHold(tenantSlug, payload, idempotencyKey, requestId);
-    let publicConfirmToken = await this.readPublicConfirmToken(prisma, booking.id);
-    if (!publicConfirmToken) {
-      publicConfirmToken = this.generatePublicConfirmToken();
-      await this.writePublicConfirmToken(prisma, booking.id, publicConfirmToken);
-    }
     return {
       booking_id: booking.id,
-      public_confirm_token: publicConfirmToken,
       id: booking.id,
       status: booking.status,
       start_at_utc: toIsoUtc(booking.start_at_utc),
@@ -633,10 +458,86 @@ export class BookingService {
   async sendVerificationPublic(tenantSlug: string, bookingId: string, idempotencyKey: string, requestId?: string) {
     await this.getPublicTenantOrThrow(tenantSlug);
     const result = await this.sendVerification(tenantSlug, bookingId, idempotencyKey, requestId);
-    if (process.env.PUBLIC_RETURN_VERIFY_TOKEN === "1") {
-      return result;
-    }
     return { status: result.status };
+  }
+
+  async previewPublicLink(slug: string, action: "confirm" | "cancel" | "reschedule", token?: string, id?: string) {
+    const invalid = { state: "invalid" };
+    if (!token) return invalid;
+    let claims;
+    try {
+      claims = verifyBookingToken(token);
+    } catch (error) {
+      return { state: error instanceof Error && error.name === "TokenExpiredError" ? "expired" : "invalid" };
+    }
+    const purpose = action === "confirm" ? "verify" : action;
+    if (claims.purpose !== purpose || !bookingUuid.test(claims.booking_id) || !bookingUuid.test(claims.tenant_id)
+      || (action !== "confirm" && claims.booking_id !== id)) return invalid;
+    const tenant = await this.getPublicTenantOrThrow(slug);
+    if (tenant.id !== claims.tenant_id) return invalid;
+    if (claims.generation === undefined) return { state: "legacy" };
+    if (claims.generation !== claims.booking_id) return invalid;
+    const booking = await prisma.booking.findFirst({
+      where: { id: claims.booking_id, tenant_id: tenant.id },
+      select: { status: true, verify_token_jti: true, hold: true, email_verified_at: true,
+        start_at_utc: true, booking_mode: true }
+    });
+    if (!booking) return invalid;
+    if (action === "confirm") {
+      if (booking.status === "confirmed" && booking.email_verified_at) return { state: "completed" };
+      if (booking.status === "expired") return { state: "expired" };
+      if (booking.status !== "pending_verify" || booking.verify_token_jti !== claims.jti) return invalid;
+      if (!booking.hold || booking.hold.expires_at_utc <= utcNow()) return { state: "expired" };
+    } else {
+      if (action === "cancel" && booking.status === "canceled") return { state: "completed" };
+      if (booking.status !== "confirmed") return invalid;
+      if (booking.start_at_utc.getTime() - CANCEL_DEADLINE_HOURS * 3600000 < Date.now()) return { state: "expired" };
+    }
+    return { state: "ready", start: booking.start_at_utc.toISOString(), mode: booking.booking_mode };
+  }
+
+  async requestLegacyRecovery(tenantSlug: string, token: string, attempt?: string) {
+    const accepted = { status: "accepted" };
+    let claims;
+    try {
+      claims = verifyBookingToken(token);
+    } catch {
+      return accepted;
+    }
+    if (claims.generation !== undefined || !bookingUuid.test(claims.booking_id) || !bookingUuid.test(claims.tenant_id)) return accepted;
+    const booking = await prisma.booking.findFirst({
+      where: { id: claims.booking_id, tenant_id: claims.tenant_id,
+        tenant: { slug: tenantSlug, public_booking_enabled: true } },
+      include: { customer: true, tenant: true, hold: true }
+    });
+    if (!booking || !booking.tenant.m365_tenant_id || process.env.GRAPH_ENABLED === "0") return accepted;
+    const key = fingerprint(["recover", token, attempt ?? Math.floor(Date.now() / 60000)]);
+    if (claims.purpose === "verify") {
+      if (booking.hold && booking.hold.expires_at_utc > utcNow() &&
+          ["hold", "pending_verify"].includes(booking.status)) {
+        try {
+          await this.sendVerification(tenantSlug, booking.id, key);
+        } catch (error) {
+          if (!(error instanceof ConflictException)) throw error;
+        }
+      }
+    } else if (booking.status === "confirmed" && booking.start_at_utc > utcNow()) {
+      // Reserve the request before dispatch. An accepted receipt does not assert delivery.
+      const receipt = await prisma.idempotencyKey.createMany({
+        data: [{ tenant_id: booking.tenant_id, scope: "recover", key, booking_id: booking.id,
+          request_hash: key, response: accepted }],
+        skipDuplicates: true
+      });
+      if (!receipt.count) return accepted;
+      const links = this.buildCustomerActionLinks(tenantSlug, booking.id, booking.tenant_id, booking.start_at_utc);
+      try {
+        await this.mailSender.send({ m365TenantId: booking.tenant.m365_tenant_id, to: booking.customer.email,
+          subject: "予約操作リンクの再発行", body: `変更: ${links.rescheduleUrl}\n取消: ${links.cancelUrl}` });
+      } catch {
+        log("warn", "booking_recovery_mail_failed");
+      }
+    }
+    return accepted;
   }
 
   async confirmBookingPublic(tenantSlug: string, token: string, idempotencyKey: string, requestId?: string) {
@@ -646,88 +547,6 @@ export class BookingService {
     const links = this.buildCustomerActionLinks(tenantSlug, booking.id, tenant.id, booking.start_at_utc);
     return { status: "confirmed", booking_id: booking.id, cancel_url: links.cancelUrl, reschedule_url: links.rescheduleUrl };
   }
-  async confirmBookingPublicById(tenantSlug: string, bookingId: string, token: string, idempotencyKey: string, requestId?: string) {
-    await this.getPublicTenantOrThrow(tenantSlug);
-    const booking = await this.confirmBookingById(tenantSlug, bookingId, token, idempotencyKey, requestId);
-    if (!booking) throw new NotFoundException("Booking not found");
-    return { status: "ok", booking };
-  }
-
-  async confirmBookingById(tenantSlug: string, bookingId: string, token: string, idempotencyKey: string, requestId?: string) {
-    log("info", "confirm_by_id_requested", { tenantSlug, bookingId, requestId });
-    const tenant = await prisma.tenant.findUnique({ where: { slug: tenantSlug } });
-    if (!tenant) throw new NotFoundException("Tenant not found");
-    if (!idempotencyKey) throw new BadRequestException("Idempotency-Key required");
-    if (!token) throw new BadRequestException("token required");
-
-    const existing = await this.checkIdempotency(tenant.id, "confirm-by-id", idempotencyKey);
-    if (existing) {
-      return prisma.booking.findFirst({ where: { id: bookingId, tenant_id: tenant.id } });
-    }
-
-    const booking = await prisma.booking.findFirst({
-      where: { id: bookingId, tenant_id: tenant.id },
-      select: {
-        id: true,
-        status: true,
-        created_at: true
-      }
-    });
-    if (!booking) return null;
-    const publicConfirmToken = await this.readPublicConfirmToken(prisma, booking.id);
-    if (booking.status !== BookingStatus.hold) {
-      throw new ConflictException("Invalid booking state");
-    }
-    if (publicConfirmToken !== token) {
-      throw new BadRequestException("invalid public confirm token");
-    }
-    if (DateTime.fromJSDate(booking.created_at, { zone: "utc" }).plus({ minutes: 15 }).toMillis() <= Date.now()) {
-      throw new BadRequestException("public confirm token expired");
-    }
-
-    const confirmed = await prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${booking.id}))`;
-
-      const latest = await tx.booking.findFirst({
-        where: { id: booking.id, tenant_id: tenant.id },
-        select: {
-          id: true,
-          status: true,
-          created_at: true
-        }
-      });
-      if (!latest) return null;
-      const latestPublicConfirmToken = await this.readPublicConfirmToken(tx, latest.id);
-      if (latest.status !== BookingStatus.hold) {
-        throw new ConflictException("Invalid booking state");
-      }
-      if (latestPublicConfirmToken !== token) {
-        throw new BadRequestException("invalid public confirm token");
-      }
-      if (DateTime.fromJSDate(latest.created_at, { zone: "utc" }).plus({ minutes: 15 }).toMillis() <= Date.now()) {
-        throw new BadRequestException("public confirm token expired");
-      }
-
-      const updated = await tx.booking.update({
-        where: { id: booking.id },
-        data: {
-          status: BookingStatus.confirmed,
-          verify_token_jti: null
-        }
-      });
-      await this.writePublicConfirmToken(tx, booking.id, null);
-      await tx.hold.deleteMany({ where: { booking_id: booking.id } });
-      return updated;
-    });
-
-    if (!confirmed) return null;
-    await this.recordIdempotency(tenant.id, "confirm-by-id", idempotencyKey);
-    await this.runPostConfirmBestEffort(tenantSlug, confirmed.id);
-    return confirmed;
-  }
-
-
-
   async cancelBookingPublic(tenantSlug: string, bookingId: string, token: string, idempotencyKey: string, requestId?: string) {
     await this.getPublicTenantOrThrow(tenantSlug);
     return this.cancelBooking(tenantSlug, bookingId, token, idempotencyKey, requestId);
@@ -761,6 +580,7 @@ export class BookingService {
     startIso: string;
     endIso: string;
   }) {
+    const checkedAt = Date.now();
     const busyBySalesperson = new Map<string, BusySlot[]>();
     for (const salesperson of params.salespersons) {
       busyBySalesperson.set(salesperson.id, []);
@@ -770,7 +590,7 @@ export class BookingService {
     if (!params.m365TenantId) return busyBySalesperson;
 
     for (const salesperson of params.salespersons) {
-      if (!salesperson.graph_user_id) continue;
+      if (!salesperson.graph_user_id) throw new ServiceUnavailableException("Calendar unavailable");
       try {
         const busy = await this.graph.getBusySlots(
           params.m365TenantId,
@@ -778,26 +598,10 @@ export class BookingService {
           params.startIso,
           params.endIso
         );
-        if (process.env.GRAPH_BUSY_DEBUG === "1") {
-          log("info", "availability_graph_busy_debug", {
-            tenantSlug: params.tenantSlug,
-            tenantId: params.tenantId,
-            salespersonId: salesperson.id,
-            graphUserId: salesperson.graph_user_id,
-            startIso: params.startIso,
-            endIso: params.endIso,
-            busyCount: busy.length,
-            sample: busy.slice(0, 5)
-          });
-        }
+        if(Date.now()-checkedAt>CALENDAR_MAX_AGE_MS) throw new Error("Stale calendar");
         busyBySalesperson.set(salesperson.id, busy);
-      } catch (e) {
-        log("warn", "availability_graph_busy_fetch_failed", {
-          tenantSlug: params.tenantSlug,
-          tenantId: params.tenantId,
-          salespersonId: salesperson.id,
-          err: e instanceof Error ? e.message : String(e)
-        });
+      } catch {
+        throw new ServiceUnavailableException({code:"CALENDAR_UNAVAILABLE",message:"Calendar unavailable"});
       }
     }
 
@@ -826,10 +630,7 @@ export class BookingService {
     if (targetSalespersons.length === 0) return [];
 
     const debugEnabled = shouldDebugAvailability({ salespersonId, date });
-    const tzForAvailability =
-      (salespersonId ? targetSalespersons[0]?.timezone : undefined) || tenant.public_timezone || "Asia/Tokyo";
-    const scope = salespersonId || BookingService.UNION_SCOPE;
-    const cacheKey = this.availabilityCacheKey(tenant.id, scope, date);
+    const tzForAvailability = tenant.public_timezone;
     if (debugEnabled) {
       logAvailabilityDebug("availability_debug_request", {
         tenantSlug,
@@ -837,16 +638,15 @@ export class BookingService {
         salespersonId: salespersonId ?? null,
         date,
         tzForAvailability,
-        cacheKey,
         nowUtc: toIsoUtc(utcNow())
       });
     }
-    const ctx = this.buildAvailabilityContext(tenant, date, tzForAvailability);
+    const ctx = buildAvailabilityContext(tenant, date, tzForAvailability);
     if (!ctx) return [];
     if (debugEnabled) {
-      const hours = this.parseBusinessHours(tenant);
+      const hours = parseBusinessHours(tenant);
       const targetLocal = DateTime.fromFormat(date, "yyyy-LL-dd", { zone: tzForAvailability });
-      const dayCfg = hours.weekly[targetLocal.toFormat("ccc").toLowerCase()] || {};
+      const dayCfg = hours.weekly[targetLocal.setLocale("en").toFormat("ccc").toLowerCase()] || {};
       logAvailabilityDebug("availability_debug_context", {
         tenantSlug,
         tenantId: tenant.id,
@@ -870,35 +670,15 @@ export class BookingService {
         slots: serializeAvailabilitySlots(ctx.slots)
       });
     }
-    const cached = this.availabilityCache.get(cacheKey);
-    if (debugEnabled) {
-      logAvailabilityDebug("availability_debug_cache", {
-        phase: "read",
-        key: cacheKey,
-        hit: !!(cached && cached.expiresAt > Date.now()),
-        salespersonId: salespersonId ?? null,
-        date
-      });
-    }
-    if (cached && cached.expiresAt > Date.now()) {
-      return cached.slots;
-    }
-
     const now = utcNow();
     const salespersonIds = targetSalespersons.map((s) => s.id);
     const occupied = await prisma.booking.findMany({
       where: {
         tenant_id: tenant.id,
         salesperson_id: { in: salespersonIds },
-        start_at_utc: { lt: ctx.dayEndUtc },
-        end_at_utc: { gt: ctx.dayStartUtc },
-        OR: [
-          { status: BookingStatus.confirmed },
-          {
-            status: { in: [BookingStatus.hold, BookingStatus.pending_verify] },
-            hold: { is: { expires_at_utc: { gt: now } } }
-          }
-        ]
+        start_at_utc: { lt: new Date(+ctx.dayEndUtc + ctx.bufferMinutes*60000) },
+        end_at_utc: { gt: new Date(+ctx.dayStartUtc - ctx.bufferMinutes*60000) },
+        ...activeOccupancy(now)
       },
       select: {
         id: true,
@@ -942,7 +722,7 @@ export class BookingService {
     }
     const debugDbFilteredSlots =
       debugEnabled && salespersonId
-        ? ctx.slots.filter((slot) => !this.slotOverlapsBusy(slot, dbBusyBySalesperson.get(salespersonId) || [], ctx.bufferMinutes))
+        ? ctx.slots.filter((slot) => !slotOverlapsBusy(slot, dbBusyBySalesperson.get(salespersonId) || [], ctx.bufferMinutes))
         : null;
     if (debugEnabled && debugDbFilteredSlots) {
       logAvailabilityDebug("availability_debug_after_booking_filter", {
@@ -960,8 +740,8 @@ export class BookingService {
       tenantId: tenant.id,
       m365TenantId: tenant.m365_tenant_id,
       salespersons: targetSalespersons.map((s) => ({ id: s.id, graph_user_id: s.graph_user_id })),
-      startIso: ctx.dayOpen.toUTC().toISO() || "",
-      endIso: ctx.dayEnd.toUTC().toISO() || ""
+      startIso: ctx.dayOpen.minus({minutes:ctx.bufferMinutes}).toUTC().toISO() || "",
+      endIso: ctx.dayEnd.plus({minutes:ctx.bufferMinutes}).toUTC().toISO() || ""
     });
     if (debugEnabled && salespersonId) {
       const debugGraphBusy = graphBusyBySalesperson.get(salespersonId) || [];
@@ -974,7 +754,7 @@ export class BookingService {
         busy: serializeBusySlots(debugGraphBusy)
       });
       const debugAfterGraphSlots = (debugDbFilteredSlots || ctx.slots).filter(
-        (slot) => !this.slotOverlapsBusy(slot, debugGraphBusy, ctx.bufferMinutes)
+        (slot) => !slotOverlapsBusy(slot, debugGraphBusy, ctx.bufferMinutes)
       );
       logAvailabilityDebug("availability_debug_after_graph_filter", {
         tenantSlug,
@@ -989,14 +769,13 @@ export class BookingService {
     const slots = ctx.slots.filter((slot) =>
       targetSalespersons.some((salesperson) => {
         const graphBusy = graphBusyBySalesperson.get(salesperson.id) || [];
-        if (this.slotOverlapsBusy(slot, graphBusy, ctx.bufferMinutes)) return false;
+        if (slotOverlapsBusy(slot, graphBusy, ctx.bufferMinutes)) return false;
         const dbBusy = dbBusyBySalesperson.get(salesperson.id) || [];
-        if (this.slotOverlapsBusy(slot, dbBusy, ctx.bufferMinutes)) return false;
+        if (slotOverlapsBusy(slot, dbBusy, ctx.bufferMinutes)) return false;
         return true;
       })
     );
 
-    this.availabilityCache.set(cacheKey, { expiresAt: Date.now() + 45_000, slots });
     if (debugEnabled) {
       logAvailabilityDebug("availability_debug_final_slots", {
         tenantSlug,
@@ -1010,38 +789,53 @@ export class BookingService {
     return slots;
   }
 
-  private async isSalespersonGraphBusyForSlot(
-    tenantSlug: string,
-    tenant: { id: string; m365_tenant_id: string | null },
-    salesperson: { id: string; graph_user_id: string },
-    startAt: Date,
-    endAt: Date,
-    bufferMinutes: number
-  ) {
-    if (process.env.GRAPH_ENABLED === "0") return false;
-    if (!tenant.m365_tenant_id || !salesperson.graph_user_id) return false;
+  private async snapshot(tenant: {id:string;slug:string;m365_tenant_id:string|null;public_business_hours:Prisma.JsonValue},
+    staff:{id:string;graph_user_id:string}[], start:Date,end:Date) {
+    const padding = parseBusinessHours(tenant).bufferMinutes*60000;
+    const checked = Date.now();
+    const map = await this.getGraphBusyMap({tenantSlug:tenant.slug,tenantId:tenant.id,m365TenantId:tenant.m365_tenant_id,
+      salespersons:staff,startIso:new Date(+start-padding).toISOString(),endIso:new Date(+end+padding).toISOString()}).catch(()=>null);
+    return (current:typeof tenant, person:typeof staff[number], from:Date,to:Date) => {
+      if (process.env.GRAPH_ENABLED==="0") return false;
+      if (!current.m365_tenant_id && !tenant.m365_tenant_id) return false;
+      const busy = map?.get(person.id);
+      if (!busy || Date.now()-checked>CALENDAR_MAX_AGE_MS || current.m365_tenant_id!==tenant.m365_tenant_id ||
+          !staff.some(p=>p.id===person.id && p.graph_user_id===person.graph_user_id) ||
+          +start!==+from || +end!==+to || parseBusinessHours(current).bufferMinutes*60000!==padding)
+        throw new ServiceUnavailableException({code:"CALENDAR_UNAVAILABLE",message:"Calendar unavailable"});
+      return slotOverlapsBusy({start_at_utc:from.toISOString(),end_at_utc:to.toISOString()},busy,padding/60000);
+    };
+  }
 
-    try {
-      const busy = await this.graph.getBusySlots(
-        tenant.m365_tenant_id,
-        salesperson.graph_user_id,
-        DateTime.fromJSDate(startAt, { zone: "utc" }).toISO() || "",
-        DateTime.fromJSDate(endAt, { zone: "utc" }).toISO() || ""
-      );
-      const slot: AvailabilitySlot = {
-        start_at_utc: DateTime.fromJSDate(startAt, { zone: "utc" }).toISO() || "",
-        end_at_utc: DateTime.fromJSDate(endAt, { zone: "utc" }).toISO() || ""
-      };
-      return this.slotOverlapsBusy(slot, busy, bufferMinutes);
-    } catch (e) {
-      log("warn", "hold_graph_busy_fetch_failed", {
-        tenantSlug,
-        tenantId: tenant.id,
-        salespersonId: salesperson.id,
-        err: e instanceof Error ? e.message : String(e)
-      });
-      return false;
-    }
+  private slotPadding(tenant:{public_timezone:string;public_business_hours:Prisma.JsonValue},start:Date,end:Date){
+    const date=DateTime.fromJSDate(start,{zone:tenant.public_timezone}).toISODate();
+    const ctx=date && buildAvailabilityContext(tenant,date,tenant.public_timezone);
+    if (!ctx || !ctx.slots.some(s=>Date.parse(s.start_at_utc)===+start && Date.parse(s.end_at_utc)===+end))
+      throw new BadRequestException({code:"INVALID_SLOT",message:"Invalid slot"});
+    return ctx.bufferMinutes*60000;
+  }
+
+  private async occupied(tx: Prisma.TransactionClient, tenantId:string, salespersonId:string, start:Date,end:Date, except?:string) {
+    const tenant=await tx.tenant.findUniqueOrThrow({where:{id:tenantId}});
+    if (!tenant.public_booking_enabled) throw new NotFoundException("Tenant not found");
+    const pad=this.slotPadding(tenant,start,end);
+    const now=utcNow();
+    // Retire stale rows before an exact-key move or insert hits the partial unique index.
+    const stale=await tx.booking.findMany({where:{tenant_id:tenantId,salesperson_id:salespersonId,
+      start_at_utc:start,end_at_utc:end,status:{in:["hold","pending_verify"]},hold:{is:{expires_at_utc:{lte:now}}}},
+      select:{id:true}});
+    for(const {id} of stale) await this.release(tx,id);
+    return tx.booking.findFirst({where:{tenant_id:tenantId,salesperson_id:salespersonId,id:except?{not:except}:undefined,
+      start_at_utc:{lt:new Date(+end+pad)},end_at_utc:{gt:new Date(+start-pad)},
+      ...activeOccupancy(now)
+    },select:{id:true}});
+  }
+
+  private async release(tx: Prisma.TransactionClient,id:string) {
+    const result=await tx.booking.updateMany({where:{id,status:{in:["hold","pending_verify"]},
+      hold:{is:{expires_at_utc:{lte:utcNow()}}}},data:{status:"expired",verify_token_jti:null}});
+    if(result.count) await tx.hold.delete({where:{booking_id:id}});
+    return result.count;
   }
 
   private async tryCreateHoldForSalespersonTx(
@@ -1050,78 +844,16 @@ export class BookingService {
       tenantId: string;
       salespersonId: string;
       customerId: string;
+      requestHash: string;
       startAt: Date;
       endAt: Date;
       idempotencyKey: string;
-      now: Date;
       bookingMode: BookingMode;
       publicNotes: string | null;
     }
   ) {
-    const lockKey = `hold:${params.tenantId}:${params.salespersonId}:${params.startAt.toISOString()}:${params.endAt.toISOString()}`;
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
-    const expiresAtUtc = this.calcHoldExpiresAtUtc(params.now);
-
-    const slotExisting = await tx.booking.findFirst({
-      where: {
-        tenant_id: params.tenantId,
-        salesperson_id: params.salespersonId,
-        start_at_utc: params.startAt,
-        end_at_utc: params.endAt
-      },
-      include: { hold: true }
-    });
-    if (slotExisting) {
-      const holdValid =
-        (slotExisting.status === BookingStatus.hold || slotExisting.status === BookingStatus.pending_verify) &&
-        !!slotExisting.hold &&
-        slotExisting.hold.expires_at_utc > params.now;
-
-      if (slotExisting.status === BookingStatus.confirmed || holdValid) {
-        return null;
-      }
-
-      return tx.booking.update({
-        where: { id: slotExisting.id },
-        data: {
-          customer_id: params.customerId,
-          status: BookingStatus.hold,
-          booking_mode: params.bookingMode,
-          public_notes: params.publicNotes,
-          idempotency_key: params.idempotencyKey,
-          verify_token_jti: null,
-          hold: {
-            upsert: {
-              create: {
-                expires_at_utc: expiresAtUtc
-              },
-              update: {
-                expires_at_utc: expiresAtUtc
-              }
-            }
-          }
-        } as any,
-        include: { hold: true }
-      });
-    }
-
-    const conflict = await tx.booking.findFirst({
-      where: {
-        tenant_id: params.tenantId,
-        salesperson_id: params.salespersonId,
-        start_at_utc: { lt: params.endAt },
-        end_at_utc: { gt: params.startAt },
-        OR: [
-          { status: BookingStatus.confirmed },
-          {
-            status: { in: [BookingStatus.hold, BookingStatus.pending_verify] },
-            hold: { is: { expires_at_utc: { gt: params.now } } }
-          }
-        ]
-      },
-      select: { id: true }
-    });
-    if (conflict) return null;
+    if (await this.occupied(tx,params.tenantId,params.salespersonId,params.startAt,params.endAt)) return null;
+    const expiresAtUtc=this.calcHoldExpiresAtUtc(utcNow());
 
     return tx.booking.create({
       data: {
@@ -1134,6 +866,7 @@ export class BookingService {
         public_notes: params.publicNotes,
         status: BookingStatus.hold,
         idempotency_key: params.idempotencyKey,
+        hold_request_hash: params.requestHash,
         hold: {
           create: {
             expires_at_utc: expiresAtUtc
@@ -1169,19 +902,8 @@ export class BookingService {
     const bookingMode = this.normalizeBookingMode(payload.booking_mode);
     const publicNotes = this.normalizePublicNotes(payload.public_notes);
 
-    const customer = await prisma.customer.upsert({
-      where: { tenant_id_email: { tenant_id: tenant.id, email: payload.customer.email } },
-      update: {
-        name: payload.customer.name,
-        company: payload.customer.company
-      },
-      create: {
-        tenant_id: tenant.id,
-        email: payload.customer.email,
-        name: payload.customer.name,
-        company: payload.customer.company
-      }
-    });
+    const requestHash = fingerprint([tenant.id, payload.salesperson_id ?? null, startAt.toISOString(), endAt.toISOString(),
+      bookingMode, publicNotes, payload.customer.email, payload.customer.name ?? null, payload.customer.company ?? null]);
 
     const availableSalespersons = await prisma.salesperson.findMany({
       where: {
@@ -1197,34 +919,40 @@ export class BookingService {
       throw new NotFoundException("Salesperson not found");
     }
     if (availableSalespersons.length === 0) {
-      throw new ConflictException("No active salesperson");
+      throw new ConflictException({code:"SLOT_UNAVAILABLE",message:"No active salesperson"});
     }
 
-    const { bufferMinutes } = this.parseBusinessHours(tenant);
-    const graphBusyIds = new Set<string>();
-    for (const salesperson of availableSalespersons) {
-      const busy = await this.isSalespersonGraphBusyForSlot(
-        tenantSlug,
-        { id: tenant.id, m365_tenant_id: tenant.m365_tenant_id },
-        { id: salesperson.id, graph_user_id: salesperson.graph_user_id },
-        startAt,
-        endAt,
-        bufferMinutes
-      );
-      if (busy) graphBusyIds.add(salesperson.id);
-    }
-
-    const now = utcNow();
-    let booking: any;
-    try {
-      booking = await prisma.$transaction(async (tx) => {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`rr:${tenant.id}`}))`;
-
+    // A valid retry returns the original hold without extending its deadline.
+    const retry = await prisma.booking.findFirst({
+      where: {tenant_id:tenant.id, idempotency_key:idempotencyKey}, select:{id:true}
+    });
+    if (!retry) this.slotPadding(tenant,startAt,endAt);
+    const graphBusy = retry ? null : await this.snapshot(tenant,availableSalespersons,startAt,endAt);
+    const booking = await slotTransaction(tenant.id,async tx=>{
+        const current=await tx.tenant.findUniqueOrThrow({where:{id:tenant.id}});
+        if (!current.public_booking_enabled || current.slug!==tenantSlug) throw new NotFoundException("Tenant not found");
         const existing = await tx.booking.findFirst({
           where: { tenant_id: tenant.id, idempotency_key: idempotencyKey },
           include: { hold: true }
         });
-        if (existing) return existing;
+        if (existing) {
+          if (existing.hold_request_hash !== requestHash || !existing.hold || existing.hold.expires_at_utc <= utcNow() ||
+              !["hold","pending_verify"].includes(existing.status)) throw new ConflictException("Idempotency conflict");
+          return {...existing,status:BookingStatus.hold};
+        }
+        const customer = await tx.customer.upsert({
+      where: { tenant_id_email: { tenant_id: tenant.id, email: payload.customer.email } },
+      update: {
+        name: payload.customer.name,
+        company: payload.customer.company
+      },
+      create: {
+        tenant_id: tenant.id,
+        email: payload.customer.email,
+        name: payload.customer.name,
+        company: payload.customer.company
+      }
+    });
 
         const ordered = await tx.salesperson.findMany({
           where: {
@@ -1233,10 +961,10 @@ export class BookingService {
             ...(payload.salesperson_id ? { id: payload.salesperson_id } : {})
           },
           orderBy: { display_name: "asc" },
-          select: { id: true, timezone: true }
+          select: { id: true, timezone: true, graph_user_id:true }
         });
         if (ordered.length === 0) {
-          throw new ConflictException("No active salesperson");
+          throw new ConflictException({code:"SLOT_UNAVAILABLE",message:"No active salesperson"});
         }
 
         let startIndex = 0;
@@ -1252,7 +980,7 @@ export class BookingService {
           const idx = payload.salesperson_id ? offset : (startIndex + offset) % ordered.length;
           const salesperson = ordered[idx];
 
-          if (graphBusyIds.has(salesperson.id)) {
+          if (!graphBusy || graphBusy(current,salesperson,startAt,endAt)) {
             continue;
           }
 
@@ -1260,10 +988,10 @@ export class BookingService {
             tenantId: tenant.id,
             salespersonId: salesperson.id,
             customerId: customer.id,
+            requestHash,
             startAt,
             endAt,
             idempotencyKey,
-            now,
             bookingMode,
             publicNotes
           });
@@ -1278,20 +1006,8 @@ export class BookingService {
           return created;
         }
 
-        throw new ConflictException("Slot already booked");
+        throw new ConflictException({code:"SLOT_UNAVAILABLE",message:"Slot already booked"});
       });
-    } catch (err) {
-      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
-        const existing = await prisma.booking.findFirst({
-          where: { tenant_id: tenant.id, idempotency_key: idempotencyKey },
-          include: { hold: true }
-        });
-        if (existing) return existing;
-        throw new ConflictException("Slot already booked");
-      }
-      throw err;
-    }
-
     if (booking.hold) {
       log("info", "hold_created", {
         booking_id: booking.id,
@@ -1305,22 +1021,10 @@ export class BookingService {
       });
     }
 
-    const assigned =
-      availableSalespersons.find((s) => s.id === booking.salesperson_id) ||
-      (await prisma.salesperson.findUnique({
-        where: { id: booking.salesperson_id },
-        select: { id: true, timezone: true }
-      }));
-    if (assigned) {
-      this.invalidateAvailabilityCacheForStart(tenant.id, assigned.id, assigned.timezone, startAt);
-    }
-
     return booking;
   }
 
   async sendVerification(tenantSlug: string, bookingId: string, idempotencyKey: string, requestId?: string) {
-    const trace = `[verify-email tenant=${tenantSlug} booking=${bookingId} request=${requestId ?? "n/a"}]`;
-    console.time(`${trace} total`);
 
     if (!idempotencyKey) throw new BadRequestException("Idempotency-Key required");
 
@@ -1329,168 +1033,82 @@ export class BookingService {
 
     log("info", "verify_email_requested", { tenantSlug, bookingId, requestId });
 
-    try {
-      console.time(`${trace} idempotency-check`);
-      const existing = await this.checkIdempotency(tenant.id, "verify-email", idempotencyKey);
-      console.timeEnd(`${trace} idempotency-check`);
-
-      if (existing) {
-        console.time(`${trace} existing-booking-load`);
-        const b = await prisma.booking.findFirst({
-          where: { id: bookingId, tenant_id: tenant.id },
-          include: { hold: true, customer: true }
-        });
-        console.timeEnd(`${trace} existing-booking-load`);
-
-        if (!b || !b.hold) throw new NotFoundException("Booking not found");
-
-        const allowedStatuses: BookingStatus[] = [BookingStatus.hold, BookingStatus.pending_verify];
-        if (!allowedStatuses.includes(b.status)) throw new ConflictException("Invalid booking state");
-
-        console.time(`${trace} existing-state-validate`);
-        if (b.hold.expires_at_utc <= utcNow()) {
-          await prisma.booking.update({
-            where: { id: b.id },
-            data: { status: BookingStatus.expired }
-          });
-          throw new ConflictException("Hold expired");
-        }
-
-        const exp = Math.floor(b.hold.expires_at_utc.getTime() / 1000);
-        const jti = b.verify_token_jti || `verify-${b.id}`;
-        const token = signBookingToken({
-          exp,
-          jti,
-          booking_id: b.id,
-          tenant_id: tenant.id,
-          purpose: "verify"
-        });
-        console.timeEnd(`${trace} existing-state-validate`);
-
-        return { status: "sent", token };
+    const scope = "verify-email";
+    const hash = fingerprint([scope,tenant.id,bookingId]);
+    const {booking,token,replay} = await slotTransaction(tenant.id,async tx => {
+      await this.lockRequest(tx,tenant.id,tenantSlug,idempotencyKey,bookingId);
+      const booking = await tx.booking.findFirst({where:{id:bookingId,tenant_id:tenant.id},include:{hold:true,customer:true}});
+      if (!booking?.hold || !["hold","pending_verify"].includes(booking.status) || booking.hold.expires_at_utc <= utcNow())
+        throw new ConflictException("Verification unavailable");
+      const replay = await this.receipt(tx,tenant.id,scope,idempotencyKey,bookingId,hash);
+      const jti = booking.verify_token_jti ?? randomUUID();
+      const token = this.issueToken(bookingId,tenant.id,"verify",Math.floor(booking.hold.expires_at_utc.getTime()/1000),jti);
+      if (!replay) {
+        await tx.booking.update({where:{id:bookingId},data:{status:"pending_verify",verify_token_jti:jti}});
+        await tx.idempotencyKey.create({data:{tenant_id:tenant.id,scope,key:idempotencyKey,booking_id:bookingId,
+          request_hash:hash,response:{status:"sent"}}});
       }
+      return {booking,token,replay};
+    });
+    if (replay) return {status:"sent",token};
+    const graphEnabled = process.env.GRAPH_ENABLED !== "0";
+    let verifyMailPayload: { m365TenantId: string; to: string; subject: string; body: string } | null = null;
+    let verifyMailSkipReason: "graph_disabled" | "tenant_m365_missing" | "verify_payload_build_failed" | null = null;
+    if (graphEnabled && tenant.m365_tenant_id) {
+      try {
+        const verifyUrl = this.buildVerifyUrl(tenantSlug, token);
+        verifyMailPayload = {
+          m365TenantId: tenant.m365_tenant_id,
+          to: booking.customer.email,
+          subject: `Booking verification ${booking.id}`,
+          body: `Please verify your booking: ${verifyUrl}`
+        };
+      } catch (e) {
 
-      console.time(`${trace} booking-load`);
-      const booking = await prisma.booking.findFirst({
-        where: { id: bookingId, tenant_id: tenant.id },
-        include: { hold: true, customer: true }
-      });
-      console.timeEnd(`${trace} booking-load`);
-
-      if (!booking || !booking.hold) throw new NotFoundException("Booking not found");
-
-      const allowedStatuses: BookingStatus[] = [BookingStatus.hold, BookingStatus.pending_verify];
-      if (!allowedStatuses.includes(booking.status)) {
-        throw new ConflictException("Invalid booking state");
-      }
-
-      console.time(`${trace} prepare`);
-      const now = utcNow();
-      if (booking.hold.expires_at_utc <= now) {
-        await prisma.booking.update({
-          where: { id: booking.id },
-          data: { status: BookingStatus.expired }
+        log("warn", "verify_email_send_prepare_failed", {
+          tenantId: tenant.id,
+          tenantSlug,
+          bookingId: booking.id,
+          requestId,
+          reason: "verify_payload_build_failed",
+          resendCandidate: true,
+          err: e instanceof Error ? e.message : String(e)
         });
-        throw new ConflictException("Hold expired");
+        verifyMailSkipReason = "verify_payload_build_failed";
       }
+    } else {
+      verifyMailSkipReason = graphEnabled ? "tenant_m365_missing" : "graph_disabled";
+    }
 
-      const exp = Math.floor(booking.hold.expires_at_utc.getTime() / 1000);
-      const jti = booking.verify_token_jti || `verify-${booking.id}`;
-      const token = signBookingToken({
-        exp,
-        jti,
-        booking_id: booking.id,
-        tenant_id: tenant.id,
-        purpose: "verify"
-      });
 
-      await prisma.booking.update({
-        where: { id: booking.id },
-        data: {
-          verify_token_jti: jti,
-          status: BookingStatus.pending_verify
-        }
-      });
-      console.timeEnd(`${trace} prepare`);
 
-      const graphEnabled = process.env.GRAPH_ENABLED !== "0";
-      let verifyMailPayload: { m365TenantId: string; to: string; subject: string; body: string } | null = null;
-      let verifyMailSkipReason: "graph_disabled" | "tenant_m365_missing" | "verify_payload_build_failed" | null = null;
-      if (graphEnabled && tenant.m365_tenant_id) {
-        try {
-          console.time(`${trace} build-verify-url`);
-          const verifyUrl = this.buildVerifyUrl(tenantSlug, token);
-          console.timeEnd(`${trace} build-verify-url`);
-          verifyMailPayload = {
-            m365TenantId: tenant.m365_tenant_id,
-            to: booking.customer.email,
-            subject: `Booking verification ${booking.id}`,
-            body: `Please verify your booking: ${verifyUrl}`
-          };
-        } catch (e) {
-          try {
-            console.timeEnd(`${trace} build-verify-url`);
-          } catch {}
-
-          log("warn", "verify_email_send_prepare_failed", {
+    if (verifyMailPayload) {
+      void Promise.resolve()
+        .then(() => this.mailSender.send(verifyMailPayload))
+        .catch((e) => {
+          log("warn", "verify_email_send_failed_async", {
             tenantId: tenant.id,
             tenantSlug,
             bookingId: booking.id,
             requestId,
-            reason: "verify_payload_build_failed",
+            reason: "mail_sender_error",
             resendCandidate: true,
             err: e instanceof Error ? e.message : String(e)
           });
-          verifyMailSkipReason = "verify_payload_build_failed";
-        }
-      } else {
-        verifyMailSkipReason = graphEnabled ? "tenant_m365_missing" : "graph_disabled";
-      }
-
-      console.time(`${trace} finalize`);
-      await this.recordIdempotency(tenant.id, "verify-email", idempotencyKey);
-      console.timeEnd(`${trace} finalize`);
-
-      if (verifyMailPayload) {
-        console.time(`${trace} send-mail-async`);
-        void Promise.resolve()
-          .then(() => this.mailSender.send(verifyMailPayload))
-          .then(() => {
-            try {
-              console.timeEnd(`${trace} send-mail-async`);
-            } catch {}
-          })
-          .catch((e) => {
-            try {
-              console.timeEnd(`${trace} send-mail-async`);
-            } catch {}
-
-            log("warn", "verify_email_send_failed_async", {
-              tenantId: tenant.id,
-              tenantSlug,
-              bookingId: booking.id,
-              requestId,
-              reason: "mail_sender_error",
-              resendCandidate: true,
-              err: e instanceof Error ? e.message : String(e)
-            });
-          });
-      } else {
-        log("info", "verify_email_send_skipped", {
-          tenantId: tenant.id,
-          tenantSlug,
-          bookingId: booking.id,
-          reason: verifyMailSkipReason ?? "unknown",
-          mailSent: false,
-          graphEnabled,
-          requestId
         });
-      }
-
-      return { status: "sent", token };
-    } finally {
-      console.timeEnd(`${trace} total`);
+    } else {
+      log("info", "verify_email_send_skipped", {
+        tenantId: tenant.id,
+        tenantSlug,
+        bookingId: booking.id,
+        reason: verifyMailSkipReason ?? "unknown",
+        mailSent: false,
+        graphEnabled,
+        requestId
+      });
     }
+
+    return { status: "sent", token };
   }
 
   private async sendConfirmationEmailBestEffort(params: {
@@ -1564,513 +1182,144 @@ export class BookingService {
     }
   }
 
-  async confirmBooking(tenantSlug: string, token: string, idempotencyKey: string, requestId?: string) {
-    if (!idempotencyKey) throw new BadRequestException("Idempotency-Key required");
-    const tenant = await prisma.tenant.findUnique({ where: { slug: tenantSlug } });
-    if (!tenant) throw new NotFoundException("Tenant not found");
-    log("info", "confirm_requested", { tenantSlug, requestId });
-
-    const unsafeTokenPayload = decodeBookingTokenUnsafe(token);
-    let tokenPayload: ReturnType<typeof verifyBookingToken>;
-    try {
-      tokenPayload = this.verifyBookingTokenOrThrow(token, "Hold expired");
-    } catch (e) {
-      log("warn", "confirm_token_verify_failed", {
-        tenantSlug,
-        requestId,
-        token_exp: unsafeTokenPayload?.exp ?? null,
-        token_purpose: unsafeTokenPayload?.purpose ?? null,
-        token_booking_id: unsafeTokenPayload?.booking_id ?? null,
-        token_tenant_id: unsafeTokenPayload?.tenant_id ?? null
-      });
-      throw e;
-    }
-    if (tokenPayload.purpose !== "verify") throw new ForbiddenException("Invalid token purpose");
-    if (tokenPayload.tenant_id !== tenant.id) throw new ForbiddenException("Token tenant mismatch");
-
-    const existing = await this.checkIdempotency(tenant.id, "confirm", idempotencyKey);
-    if (existing) {
-      return prisma.booking.findFirst({ where: { id: tokenPayload.booking_id, tenant_id: tenant.id } });
-    }
-
-    const booking = await prisma.booking.findFirst({
-      where: { id: tokenPayload.booking_id, tenant_id: tenant.id },
-      include: { customer: true, salesperson: true, hold: true, graph_event: true }
-    });
-    if (!booking || !booking.customer || !booking.salesperson) throw new NotFoundException("Booking not found");
-    const nowUtc = utcNow();
-
-    log("info", "confirm_state_check", {
-      tenantSlug,
-      requestId,
-      booking_id: booking.id,
-      booking_status: booking.status,
-      hold_expires_at_utc: booking.hold ? toIsoUtc(booking.hold.expires_at_utc) : null,
-      now_utc: toIsoUtc(nowUtc),
-      token_exp: tokenPayload.exp,
-      token_purpose: tokenPayload.purpose,
-      token_booking_id: tokenPayload.booking_id,
-      token_tenant_id: tokenPayload.tenant_id
-    });
-
-    if (booking.status === BookingStatus.confirmed) {
-      await this.recordIdempotency(tenant.id, "confirm", idempotencyKey);
-      return booking;
-    }
-
-    if (booking.verify_token_jti !== tokenPayload.jti) {
-      log("warn", "confirm_rejected", {
-        tenantSlug,
-        requestId,
-        bookingId: booking.id,
-        bookingStatus: booking.status,
-        verifyTokenJti: booking.verify_token_jti,
-        tokenJti: tokenPayload.jti,
-        holdExpiresAtUtc: booking.hold ? toIsoUtc(booking.hold.expires_at_utc) : null
-      });
-      throw new ForbiddenException("Token already used");
-    }
-
-    if (booking.status !== BookingStatus.pending_verify) {
-      log("warn", "confirm_rejected", {
-        tenantSlug,
-        requestId,
-        bookingId: booking.id,
-        bookingStatus: booking.status,
-        verifyTokenJti: booking.verify_token_jti,
-        tokenJti: tokenPayload.jti,
-        holdExpiresAtUtc: booking.hold ? toIsoUtc(booking.hold.expires_at_utc) : null
-      });
-      throw new ConflictException("Invalid booking state");
-    }
-
-    if (!booking.hold || booking.hold.expires_at_utc <= nowUtc) {
-      log("warn", "confirm_hold_expired", {
-        tenantSlug,
-        requestId,
-        booking_id: booking.id,
-        booking_status: booking.status,
-        hold_expires_at_utc: booking.hold ? toIsoUtc(booking.hold.expires_at_utc) : null,
-        now_utc: toIsoUtc(nowUtc),
-        token_exp: tokenPayload.exp,
-        token_purpose: tokenPayload.purpose,
-        token_booking_id: tokenPayload.booking_id,
-        token_tenant_id: tokenPayload.tenant_id
-      });
-      await prisma.booking.update({ where: { id: booking.id }, data: { status: BookingStatus.expired } });
-      throw new ConflictException("Hold expired");
-    }
-    const initialSlotConflict = await prisma.booking.findFirst({
-      where: {
-        tenant_id: tenant.id,
-        salesperson_id: booking.salesperson_id,
-        start_at_utc: { lt: booking.end_at_utc },
-        end_at_utc: { gt: booking.start_at_utc },
-        NOT: { id: booking.id },
-        OR: [
-          { status: BookingStatus.confirmed },
-          {
-            status: { in: [BookingStatus.hold, BookingStatus.pending_verify] },
-            hold: { is: { expires_at_utc: { gt: nowUtc } } }
-          }
-        ]
-      },
-      select: { id: true }
-    });
-    if (initialSlotConflict) {
-      throw new ConflictException("Slot already taken");
-    }
-
-    const confirmed = await prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${booking.id}))`;
-      const nowInTx = utcNow();
-      const latest = await tx.booking.findFirst({
-        where: { id: booking.id, tenant_id: tenant.id },
-        include: { hold: true }
-      });
-      if (!latest) return null;
-      if (latest.status === BookingStatus.confirmed) return latest;
-      if (latest.status !== BookingStatus.pending_verify) {
-        throw new ConflictException("Invalid booking state");
-      }
-      if (latest.verify_token_jti !== tokenPayload.jti) {
-        throw new ForbiddenException("Token already used");
-      }
-      if (!latest.hold || latest.hold.expires_at_utc <= nowInTx) {
-        log("warn", "confirm_hold_expired", {
-          tenantSlug,
-          requestId,
-          booking_id: latest.id,
-          booking_status: latest.status,
-          hold_expires_at_utc: latest.hold ? toIsoUtc(latest.hold.expires_at_utc) : null,
-          now_utc: toIsoUtc(nowInTx),
-          token_exp: tokenPayload.exp,
-          token_purpose: tokenPayload.purpose,
-          token_booking_id: tokenPayload.booking_id,
-          token_tenant_id: tokenPayload.tenant_id
-        });
-        await tx.booking.update({
-          where: { id: latest.id },
-          data: { status: BookingStatus.expired }
-        });
-        throw new ConflictException("Hold expired");
-      }
-
-      const slotConflict = await tx.booking.findFirst({
-        where: {
-          tenant_id: tenant.id,
-          salesperson_id: latest.salesperson_id,
-          start_at_utc: { lt: latest.end_at_utc },
-          end_at_utc: { gt: latest.start_at_utc },
-          NOT: { id: latest.id },
-          OR: [
-            { status: BookingStatus.confirmed },
-            {
-              status: { in: [BookingStatus.hold, BookingStatus.pending_verify] },
-              hold: { is: { expires_at_utc: { gt: nowInTx } } }
-            }
-          ]
-        },
-        select: { id: true }
-      });
-      if (slotConflict) {
-        throw new ConflictException("Slot already taken");
-      }
-
-      const updated = await tx.booking.update({
-        where: { id: latest.id },
-        data: {
-          status: BookingStatus.confirmed,
-          verify_token_jti: null
-        }
-      });
-      await this.writePublicConfirmToken(tx, latest.id, null);
-      await tx.hold.deleteMany({ where: { booking_id: latest.id } });
-      return updated;
-    });
-
-    if (!confirmed) {
-      return null;
-    }
-    await this.recordIdempotency(tenant.id, "confirm", idempotencyKey);
-    try {
-      await this.runPostConfirmBestEffort(tenantSlug, confirmed.id);
-    } catch (e) {
-      log("warn", "confirm_post_process_failed", {
-        tenantSlug,
-        booking_id: confirmed.id,
-        err: e instanceof Error ? e.message : String(e)
-      });
-    }
-    return confirmed;
+  private async lockRequest(tx: Prisma.TransactionClient, tenantId: string, slug: string, key: string, id: string) {
+    if (!key || key.length > 256) throw new BadRequestException("Invalid Idempotency-Key");
+    if (!await tx.tenant.findFirst({where:{id:tenantId,slug,public_booking_enabled:true}})) throw new NotFoundException("Tenant not found");
+    const rows = await tx.$queryRaw<{id:string}[]>`SELECT id FROM bookings WHERE id=${id}::uuid AND tenant_id=${tenantId}::uuid FOR UPDATE`;
+    if (!rows.length) throw new NotFoundException("Booking not found");
   }
 
-  async cancelBooking(tenantSlug: string, bookingId: string, token: string, idempotencyKey: string, requestId?: string) {
-    if (!idempotencyKey) throw new BadRequestException("Idempotency-Key required");
-    const tenant = await prisma.tenant.findUnique({ where: { slug: tenantSlug } });
-    if (!tenant) throw new NotFoundException("Tenant not found");
-    log("info", "cancel_requested", { tenantSlug, bookingId, requestId });
-    log("info", "public_booking_cancel_begin", {
-      tag: "public_booking_cancel_begin",
-      bookingId,
-      requestId: requestId ?? null
-    });
+  private async receipt(tx: Prisma.TransactionClient, tenantId: string, scope: string, key: string,
+    id: string, hash: string) {
+    const row = await tx.idempotencyKey.findUnique({where:{tenant_id_scope_key:{tenant_id:tenantId,scope,key}}});
+    if (!row) return null;
+    if (row.booking_id !== id || row.request_hash !== hash || !row.response ||
+        row.created_at.getTime() + 86400000 <= Date.now()) throw new ConflictException("Idempotency conflict");
+    return row.response as ActionReceipt;
+  }
 
-    const booking = await prisma.booking.findFirst({
-      where: { id: bookingId, tenant_id: tenant.id },
-      include: { meeting: true, graph_event: true, salesperson: true },
-    });
-    if (!booking) throw new NotFoundException("Booking not found");
-
-    const tz = booking.salesperson?.timezone ?? "utc";
-    const cancelDebugEnabled = shouldDebugAvailability({
-      salespersonId: booking.salesperson_id,
-      date: DateTime.fromJSDate(booking.start_at_utc, { zone: "utc" }).setZone(tz).toFormat("yyyy-LL-dd")
-    });
-    if (cancelDebugEnabled) {
-      log("info", "public_booking_cancel_loaded", {
-        tag: "public_booking_cancel_loaded",
-        bookingId: booking.id,
-        statusBefore: booking.status,
-        salespersonId: booking.salesperson_id,
-        startAtUtc: toIsoUtc(booking.start_at_utc),
-        endAtUtc: toIsoUtc(booking.end_at_utc),
-        timezone: tz,
-        requestId: requestId ?? null
-      });
+  private authorize(token: string, purpose: TokenPurpose, tenantId: string, id?: string) {
+    const claims = this.verifyBookingTokenOrThrow(token);
+    if (claims.purpose !== purpose || claims.tenant_id !== tenantId ||
+        (id !== undefined && claims.booking_id !== id) || claims.generation !== claims.booking_id ||
+        !bookingUuid.test(claims.booking_id)) {
+      throw new ForbiddenException("Invalid token");
     }
-    if (booking.status === BookingStatus.canceled) {
-      await prisma.hold.deleteMany({ where: { booking_id: booking.id } });
-      const invalidatedKeys = this.invalidateAvailabilityCacheForStart(tenant.id, booking.salesperson_id, tz, booking.start_at_utc);
-      if (cancelDebugEnabled) {
-        log("info", "availability_cache_invalidated", {
-          tag: "availability_cache_invalidated",
-          bookingId: booking.id,
-          salespersonId: booking.salesperson_id,
-          invalidatedKeys
-        });
+    return claims;
+  }
+
+  private async applyAuthorizedAction(tenantSlug: string, purpose: TokenPurpose, token: string, key: string,
+    target?: string, move?: {start:Date;end:Date}) {
+    const tenant = await this.getPublicTenantOrThrow(tenantSlug);
+    const claims = this.authorize(token, purpose, tenant.id, target);
+    const id = claims.booking_id;
+    const scope = purpose === "verify" ? "confirm" : purpose;
+    const hash = fingerprint([scope,tenant.id,id,token,move?.start.toISOString(),move?.end.toISOString()]);
+    const initial=purpose==="cancel"?null:await prisma.booking.findFirst({where:{id,tenant_id:tenant.id},include:{tenant:true,salesperson:true}});
+    const check=initial && await this.snapshot(initial.tenant,[initial.salesperson],move?.start??initial.start_at_utc,move?.end??initial.end_at_utc);
+    return slotTransaction(tenant.id,async tx => {
+      await this.lockRequest(tx,tenant.id,tenantSlug,key,id);
+      this.authorize(token,purpose,tenant.id,id);
+      const booking = await tx.booking.findFirstOrThrow({where:{id,tenant_id:tenant.id},
+        include:{hold:true,meeting:true,graph_event:true,salesperson:true,tenant:true}});
+      const now = utcNow();
+      // A consumed verification ticket can only read its own committed receipt.
+      const completed = purpose === "verify" ? booking.status === "confirmed" && !!booking.email_verified_at :
+        purpose === "cancel" ? booking.status === "canceled" : booking.status === "confirmed";
+      const pending = booking.status === "pending_verify" && booking.verify_token_jti === claims.jti &&
+        !!booking.hold && booking.hold.expires_at_utc > now;
+      if (purpose === "verify" ? !pending && !completed : booking.status !== "confirmed" && !completed)
+        throw new ForbiddenException("Invalid token or state");
+      const replay = await this.receipt(tx,tenant.id,scope,key,id,hash);
+      if (replay) {
+        if (!completed) throw new ConflictException("Invalid booking state");
+        return {booking,response:replay,replay:true};
       }
-      return { status: "canceled" };
-    }
 
-    const existing = await this.checkIdempotency(tenant.id, "cancel", idempotencyKey);
-    if (existing) {
-      await prisma.hold.deleteMany({ where: { booking_id: booking.id } });
-      const invalidatedKeys = this.invalidateAvailabilityCacheForStart(tenant.id, booking.salesperson_id, tz, booking.start_at_utc);
-      if (cancelDebugEnabled) {
-        log("info", "availability_cache_invalidated", {
-          tag: "availability_cache_invalidated",
-          bookingId: booking.id,
-          salespersonId: booking.salesperson_id,
-          invalidatedKeys
-        });
+
+      const assertFree=async(start:Date,end:Date)=>{
+        if(!booking.salesperson.active || !check || await this.occupied(tx,tenant.id,booking.salesperson_id,start,end,id) ||
+          check(booking.tenant,booking.salesperson,start,end))
+          throw new ConflictException({code:"SLOT_UNAVAILABLE",message:"Slot already taken"});
+      };
+      const response: ActionReceipt = {status:"confirmed",booking_id:id,start_at_utc:toIsoUtc(booking.start_at_utc)};
+      if (purpose === "verify") {
+        if (!pending) throw new ConflictException("Verification unavailable");
+        await assertFree(booking.start_at_utc,booking.end_at_utc);
+        const changed = await tx.booking.updateMany({where:{id,tenant_id:tenant.id,status:"pending_verify",
+          verify_token_jti:claims.jti,hold:{is:{expires_at_utc:{gt:utcNow()}}}},
+          data:{status:"confirmed",verify_token_jti:null,email_verified_at:now}});
+        if (changed.count !== 1) throw new ConflictException("Hold expired");
+        await tx.hold.delete({where:{booking_id:id}});
+      } else {
+        if (booking.status !== "confirmed") throw new ConflictException("Invalid booking state");
+        if (DateTime.fromJSDate(booking.start_at_utc).minus({hours:CANCEL_DEADLINE_HOURS}).toMillis() < now.getTime())
+          throw new ConflictException("Booking deadline passed");
+        if (purpose === "cancel") {
+          await tx.booking.update({where:{id},data:{status:"canceled"}});
+          await tx.hold.deleteMany({where:{booking_id:id}});
+          response.status = "canceled";
+        } else {
+          if (!move) throw new BadRequestException("Missing slot");
+          if (booking.start_at_utc.getTime() !== move.start.getTime() || booking.end_at_utc.getTime() !== move.end.getTime()) {
+            if (!initial || +initial.start_at_utc!==+booking.start_at_utc || +initial.end_at_utc!==+booking.end_at_utc)
+              throw new ConflictException({code:"SLOT_UNAVAILABLE",message:"Booking changed"});
+            await assertFree(move.start,move.end);
+            await tx.booking.update({where:{id},data:{start_at_utc:move.start,end_at_utc:move.end}});
+            await tx.trackingEvent.create({data:{tenant_id:tenant.id,booking_id:id,type:"booking.rescheduled",occurred_at_utc:now,
+              meta_json:{old_start_at_utc:response.start_at_utc,old_end_at_utc:toIsoUtc(booking.end_at_utc),
+                new_start_at_utc:toIsoUtc(move.start),new_end_at_utc:toIsoUtc(move.end),by:"public_token"}}});
+          }
+          Object.assign(response,{status:"rescheduled",old_start_at_utc:response.start_at_utc,
+            old_end_at_utc:toIsoUtc(booking.end_at_utc),new_start_at_utc:toIsoUtc(move.start),new_end_at_utc:toIsoUtc(move.end)});
+        }
       }
-      return { status: "canceled" };
+      await tx.idempotencyKey.create({data:{tenant_id:tenant.id,scope,key,booking_id:id,request_hash:hash,response}});
+      return {booking,response,replay:false};
+    });
+  }
+
+  async confirmBooking(tenantSlug: string, token: string, key: string, _requestId?: string) {
+    const {response,replay} = await this.applyAuthorizedAction(tenantSlug,"verify",token,key);
+    if (!replay) {
+      try { await this.runPostConfirmBestEffort(tenantSlug,response.booking_id); }
+      catch { log("warn","confirm_post_process_failed"); }
     }
+    return {id:response.booking_id,status:response.status,start_at_utc:new Date(response.start_at_utc)};
+  }
 
-    if (!token) throw new BadRequestException("token required");
-    const tokenPayload = this.verifyBookingTokenOrThrow(token);
-    if (tokenPayload.purpose !== "cancel") throw new ForbiddenException("Invalid token purpose");
-    if (tokenPayload.booking_id !== booking.id) throw new ForbiddenException("Token booking mismatch");
-    if (tokenPayload.tenant_id !== tenant.id) throw new ForbiddenException("Token tenant mismatch");
-
-    if (booking.status !== BookingStatus.confirmed) throw new ConflictException("Invalid booking state");
-    const deadline = DateTime.fromJSDate(booking.start_at_utc).minus({ hours: CANCEL_DEADLINE_HOURS });
-    if (DateTime.utc() > deadline) throw new ConflictException("Cancel deadline passed");
-
-    const canceled = await prisma.booking.update({ where: { id: booking.id }, data: { status: BookingStatus.canceled } });
-    await prisma.hold.deleteMany({ where: { booking_id: booking.id } });
-    if (cancelDebugEnabled) {
-      log("info", "public_booking_canceled", {
-        tag: "public_booking_canceled",
-        bookingId: booking.id,
-        statusAfter: canceled.status,
-        salespersonId: booking.salesperson_id,
-        startAtUtc: toIsoUtc(booking.start_at_utc),
-        endAtUtc: toIsoUtc(booking.end_at_utc)
-      });
-    }
-
-    try {
+  async cancelBooking(tenantSlug: string, id: string, token: string, key: string, _requestId?: string) {
+    const {booking,replay} = await this.applyAuthorizedAction(tenantSlug,"cancel",token,key,id);
+    if (!replay) {
       if (booking.graph_event) {
-        await this.graph.deleteEvent(
-          tenant.m365_tenant_id || "",
-          booking.graph_event.organizer_user_id,
-          booking.graph_event.event_id
-        );
+        try {
+          const tenant = await prisma.tenant.findUniqueOrThrow({where:{id:booking.tenant_id}});
+          await this.graph.deleteEvent(tenant.m365_tenant_id ?? "",booking.graph_event.organizer_user_id,booking.graph_event.event_id);
+        } catch { log("warn","cancel_graph_delete_failed"); }
       }
-    } catch (e) {
-      log("warn", "cancel_graph_delete_failed", {
-        tenantSlug,
-        bookingId: booking.id,
-        requestId,
-        err: e instanceof Error ? e.message : String(e),
-      });
-    }
-    try {
       if (booking.meeting) {
-        await this.zoom.deleteMeeting(booking.meeting.provider_meeting_id);
+        try { await this.zoom.deleteMeeting(booking.meeting.provider_meeting_id); }
+        catch { log("warn","cancel_zoom_delete_failed"); }
       }
-    } catch (e) {
-      log("warn", "cancel_zoom_delete_failed", {
-        tenantSlug,
-        bookingId: booking.id,
-        requestId,
-        err: e instanceof Error ? e.message : String(e),
-      });
     }
-    await this.recordIdempotency(tenant.id, "cancel", idempotencyKey);
-    const invalidatedKeys = this.invalidateAvailabilityCacheForStart(tenant.id, booking.salesperson_id, tz, booking.start_at_utc);
-    if (cancelDebugEnabled) {
-      log("info", "availability_cache_invalidated", {
-        tag: "availability_cache_invalidated",
-        bookingId: booking.id,
-        salespersonId: booking.salesperson_id,
-        invalidatedKeys
-      });
-    }
-    return { status: "canceled" };
+    return {status:"canceled"};
   }
 
-  async rescheduleBooking(
-    tenantSlug: string,
-    bookingId: string,
-    token: string,
-    payload: { new_start_at: string; new_end_at: string },
-    idempotencyKey: string,
-    requestId?: string
-  ) {
-    if (!idempotencyKey) throw new BadRequestException("Idempotency-Key required");
-    const tenant = await prisma.tenant.findUnique({ where: { slug: tenantSlug } });
-    if (!tenant) throw new NotFoundException("Tenant not found");
-    log("info", "reschedule_requested", { tenantSlug, bookingId, requestId });
-
-    if (!token) throw new BadRequestException("token required");
-    const tokenPayload = this.verifyBookingTokenOrThrow(token);
-    if (tokenPayload.purpose !== "reschedule") throw new ForbiddenException("Invalid token purpose");
-    if (tokenPayload.booking_id !== bookingId) throw new ForbiddenException("Token booking mismatch");
-    if (tokenPayload.tenant_id !== tenant.id) throw new ForbiddenException("Token tenant mismatch");
-
-    const booking = await prisma.booking.findFirst({
-      where: { id: bookingId, tenant_id: tenant.id },
-      include: { salesperson: true, graph_event: true }
-    });
-    if (!booking) throw new NotFoundException("Booking not found");
-
-    const newStartAt = parseIsoToUtc(payload.new_start_at);
-    const newEndAt = parseIsoToUtc(payload.new_end_at);
-    if (newEndAt <= newStartAt) throw new BadRequestException("invalid slot range");
-    const now = utcNow();
-
-    const existing = await this.checkIdempotency(tenant.id, "reschedule", idempotencyKey);
-    if (existing) {
-      return {
-        status: "rescheduled",
-        booking_id: booking.id,
-        old_start_at_utc: toIsoUtc(booking.start_at_utc),
-        old_end_at_utc: toIsoUtc(booking.end_at_utc),
-        new_start_at_utc: toIsoUtc(newStartAt),
-        new_end_at_utc: toIsoUtc(newEndAt)
-      };
-    }
-
-    if (booking.status !== BookingStatus.confirmed) throw new ConflictException("Invalid booking state");
-
-    const deadline = DateTime.fromJSDate(booking.start_at_utc).minus({ hours: CANCEL_DEADLINE_HOURS });
-    if (DateTime.utc() > deadline) throw new ConflictException("Reschedule deadline passed");
-
-    const sameAsCurrent =
-      booking.start_at_utc.getTime() === newStartAt.getTime() &&
-      booking.end_at_utc.getTime() === newEndAt.getTime();
-    if (sameAsCurrent) {
-      if (booking.customer_reinvite_required && this.canPatchGraphEvent(tenant, booking)) {
-        await this.patchGraphEventTimesBestEffort({
-          tenantId: tenant.id,
-          m365TenantId: tenant.m365_tenant_id || "",
-          bookingId: booking.id,
-          organizerUserId: booking.graph_event!.organizer_user_id,
-          eventId: booking.graph_event!.event_id,
-          startUtc: booking.start_at_utc,
-          endUtc: booking.end_at_utc,
-          action: "reschedule_patch"
-        });
+  async rescheduleBooking(tenantSlug: string, id: string, token: string,
+    payload:{new_start_at:string;new_end_at:string},key:string,_requestId?:string) {
+    const start = parseIsoToUtc(payload.new_start_at), end = parseIsoToUtc(payload.new_end_at);
+    if (end <= start) throw new BadRequestException("invalid slot range");
+    const {booking,response,replay} = await this.applyAuthorizedAction(tenantSlug,"reschedule",token,key,id,{start,end});
+    if (!replay) {
+      const tenant = await prisma.tenant.findUniqueOrThrow({where:{id:booking.tenant_id}});
+      const moved = +booking.start_at_utc !== +start || +booking.end_at_utc !== +end;
+      if ((moved || booking.customer_reinvite_required) && this.canPatchGraphEvent(tenant,booking)) {
+        await this.patchGraphEventTimesBestEffort({tenantId:tenant.id,m365TenantId:tenant.m365_tenant_id ?? "",bookingId:id,
+          organizerUserId:booking.graph_event!.organizer_user_id,eventId:booking.graph_event!.event_id,startUtc:start,endUtc:end,action:"reschedule_patch"});
       }
-      await this.recordIdempotency(tenant.id, "reschedule", idempotencyKey);
-      return {
-        status: "rescheduled",
-        booking_id: booking.id,
-        old_start_at_utc: toIsoUtc(booking.start_at_utc),
-        old_end_at_utc: toIsoUtc(booking.end_at_utc),
-        new_start_at_utc: toIsoUtc(newStartAt),
-        new_end_at_utc: toIsoUtc(newEndAt)
-      };
     }
-
-    const result = await prisma.$transaction(async (tx) => {
-
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${booking.id}))`;
-
-      const latest = await tx.booking.findFirst({ where: { id: booking.id } });
-      if (!latest) throw new NotFoundException("Booking not found");
-      if (latest.status !== BookingStatus.confirmed) throw new ConflictException("Invalid booking state");
-
-      const latestSameAsCurrent =
-        latest.start_at_utc.getTime() === newStartAt.getTime() &&
-        latest.end_at_utc.getTime() === newEndAt.getTime();
-      if (latestSameAsCurrent) {
-        return {
-          bookingId: latest.id,
-          oldStartAtUtc: latest.start_at_utc,
-          oldEndAtUtc: latest.end_at_utc,
-          newStartAtUtc: latest.start_at_utc,
-          newEndAtUtc: latest.end_at_utc
-        };
-      }
-
-      const slotExisting = await tx.booking.findFirst({
-        where: {
-          tenant_id: latest.tenant_id,
-          salesperson_id: latest.salesperson_id,
-          start_at_utc: { lt: newEndAt },
-          end_at_utc: { gt: newStartAt },
-          status: { in: [BookingStatus.confirmed, BookingStatus.hold, BookingStatus.pending_verify] },
-          NOT: { id: latest.id }
-        },
-        include: { hold: true }
-      });
-      if (slotExisting) {
-        const holdValid =
-          (slotExisting.status === BookingStatus.hold || slotExisting.status === BookingStatus.pending_verify) &&
-          !!slotExisting.hold &&
-          slotExisting.hold.expires_at_utc > now;
-        if (slotExisting.status === BookingStatus.confirmed || holdValid) {
-          throw new ConflictException("Slot already taken");
-        }
-      }
-
-      const oldStartAtUtc = latest.start_at_utc;
-      const oldEndAtUtc = latest.end_at_utc;
-
-      await tx.booking.update({
-        where: { id: latest.id },
-        data: {
-          start_at_utc: newStartAt,
-          end_at_utc: newEndAt
-        }
-      });
-
-      await tx.trackingEvent.create({
-        data: {
-          tenant_id: latest.tenant_id,
-          booking_id: latest.id,
-          type: "booking.rescheduled",
-          occurred_at_utc: now,
-          meta_json: {
-            old_start_at_utc: toIsoUtc(oldStartAtUtc),
-            old_end_at_utc: toIsoUtc(oldEndAtUtc),
-            new_start_at_utc: toIsoUtc(newStartAt),
-            new_end_at_utc: toIsoUtc(newEndAt),
-            by: "public_token"
-          }
-        }
-      });
-
-      return {
-        bookingId: latest.id,
-        oldStartAtUtc,
-        oldEndAtUtc,
-        newStartAtUtc: newStartAt,
-        newEndAtUtc: newEndAt
-      };
-    });
-
-    await this.recordIdempotency(tenant.id, "reschedule", idempotencyKey);
-
-    if (this.canPatchGraphEvent(tenant, booking)) {
-      await this.patchGraphEventTimesBestEffort({
-        tenantId: tenant.id,
-        m365TenantId: tenant.m365_tenant_id || "",
-        bookingId: booking.id,
-        organizerUserId: booking.graph_event!.organizer_user_id,
-        eventId: booking.graph_event!.event_id,
-        startUtc: newStartAt,
-        endUtc: newEndAt,
-        action: "reschedule_patch"
-      });
-    }
-
-    const tz = booking.salesperson?.timezone ?? "utc";
-    this.invalidateAvailabilityCacheForStart(tenant.id, booking.salesperson_id, tz, booking.start_at_utc);
-    this.invalidateAvailabilityCacheForStart(tenant.id, booking.salesperson_id, tz, newStartAt);
-
-    return {
-      status: "rescheduled",
-      booking_id: result.bookingId,
-      old_start_at_utc: toIsoUtc(result.oldStartAtUtc),
-      old_end_at_utc: toIsoUtc(result.oldEndAtUtc),
-      new_start_at_utc: toIsoUtc(result.newStartAtUtc),
-      new_end_at_utc: toIsoUtc(result.newEndAtUtc)
-    };
+    const {start_at_utc: _original,...result}=response;
+    return result;
   }
 
   async reinviteBookingInternal(tenantSlug: string, bookingId: string) {
@@ -2343,50 +1592,17 @@ export class BookingService {
 
   async expireHolds() {
     const now = utcNow();
+    await prisma.idempotencyKey.deleteMany({where:{request_hash:{not:null},created_at:{lte:new Date(now.getTime()-86400000)}}});
     const expired = await prisma.booking.findMany({
       where: {
         status: { in: [BookingStatus.hold, BookingStatus.pending_verify] },
-        hold: { is: { expires_at_utc: { lt: now } } }
+        hold: { is: { expires_at_utc: { lte: now } } }
       },
-      select: { id: true }
+      select: { id: true,tenant_id:true }
     });
-    const ids = expired.map((b) => b.id);
-    if (ids.length === 0) {
-      return { expiredBookings: 0, deletedHolds: 0 };
-    }
-
-    const [bookingRes, holdRes] = await prisma.$transaction([
-      prisma.booking.updateMany({
-        where: { id: { in: ids }, status: { in: [BookingStatus.hold, BookingStatus.pending_verify] } },
-        data: { status: BookingStatus.expired }
-      }),
-      prisma.hold.deleteMany({
-        where: { booking_id: { in: ids } }
-      })
-    ]);
-
-    this.availabilityCache.clear();
-    return { expiredBookings: bookingRes.count, deletedHolds: holdRes.count };
-  }
-
-  private async checkIdempotency(tenantId: string, scope: string, key: string) {
-    const existing = await prisma.idempotencyKey.findUnique({
-      where: { tenant_id_scope_key: { tenant_id: tenantId, scope, key } }
-    });
-    return Boolean(existing);
-  }
-
-  private async recordIdempotency(tenantId: string, scope: string, key: string) {
-    try {
-      await prisma.idempotencyKey.create({
-        data: { tenant_id: tenantId, scope, key }
-      });
-    } catch (err) {
-      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
-        return;
-      }
-      throw err;
-    }
+    let count=0;
+    for(const row of expired) count+=await slotTransaction(row.tenant_id,tx=>this.release(tx,row.id));
+    return {expiredBookings:count,deletedHolds:count};
   }
 
   issueToken(bookingId: string, tenantId: string, purpose: TokenPurpose, expSeconds: number, jti: string) {
@@ -2395,6 +1611,7 @@ export class BookingService {
       jti,
       booking_id: bookingId,
       tenant_id: tenantId,
+      generation: bookingId,
       purpose
     });
   }

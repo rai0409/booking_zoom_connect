@@ -8,9 +8,11 @@ import {
   Param,
   Post,
   Query,
+  NotFoundException,
   UnauthorizedException
 } from "@nestjs/common";
 import { BookingService } from "./services/booking.service";
+import { prisma } from "./prisma";
 import { config } from "./config";
 
 @Controller("v1/internal")
@@ -24,6 +26,21 @@ export class InternalController {
     if (!apiKey || apiKey !== config.adminApiKey) {
       throw new UnauthorizedException("Invalid API key");
     }
+  }
+
+  // Log the authorized request before dispatch. Completion is not implied.
+  private async recordRequest(action: string, where: { slug: string } | { id: string }, bookingId?: string) {
+    const tenant = await prisma.tenant.findUnique({ where, select: { id: true } });
+    if (!tenant) throw new NotFoundException();
+    if (bookingId !== undefined) {
+      if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(bookingId) ||
+        !(await prisma.booking.findFirst({where:{tenant_id:tenant.id,id:bookingId},select:{id:true}}))) throw new NotFoundException();
+    }
+    await prisma.auditLog.create({data:{
+      tenant_id:tenant.id, actor_type:"operator", actor_id:"internal-api",
+      action:"operator_request_"+action, target_type:bookingId?"booking":"tenant",
+      target_id:bookingId??tenant.id, created_at_utc:new Date()
+    }});
   }
 
   @Get(":tenantSlug/bookings")
@@ -40,6 +57,7 @@ export class InternalController {
     if (parsedLimit !== undefined && !Number.isFinite(parsedLimit)) {
       throw new BadRequestException("limit must be a number");
     }
+    await this.recordRequest("list", {slug:tenantSlug});
     return this.bookingService.listBookingsInternal(tenantSlug, {
       from,
       to,
@@ -54,6 +72,7 @@ export class InternalController {
     @Headers("x-admin-api-key") apiKey: string | undefined
   ) {
     this.assertAdminApiKey(apiKey);
+    await this.recordRequest("links", {slug:tenantSlug}, bookingId);
     return this.bookingService.buildCustomerLinksInternal(tenantSlug, bookingId);
   }
 
@@ -64,6 +83,7 @@ export class InternalController {
     @Headers("x-admin-api-key") apiKey: string | undefined
   ) {
     this.assertAdminApiKey(apiKey);
+    await this.recordRequest("reinvite", {slug:tenantSlug}, bookingId);
     return this.bookingService.reinviteBookingInternal(tenantSlug, bookingId);
   }
 
@@ -76,6 +96,7 @@ export class InternalController {
   ) {
     this.assertAdminApiKey(apiKey);
     if (!tenantId) throw new BadRequestException("X-Tenant-Id required");
+    await this.recordRequest("attendance", {id:tenantId}, bookingId);
     return this.bookingService.recordAttendance(bookingId, tenantId, body.status);
   }
 }

@@ -1,10 +1,11 @@
+import { serverOrigin, responseHeaders } from "../../../../../../server-origin";
 import { NextResponse } from "next/server";
 
 type RouteContext = { params: Promise<{ tenantSlug: string; bookingId: string }> };
 
 export async function POST(req: Request, context: RouteContext) {
   const params = await context.params;
-  const base = process.env.API_BASE_URL ?? "http://127.0.0.1:4000";
+  const base = serverOrigin("API_BASE_URL");
   const idem = req.headers.get("idempotency-key") ?? req.headers.get("Idempotency-Key");
   const payload = await req.json();
   const token = payload?.token;
@@ -21,6 +22,6 @@ export async function POST(req: Request, context: RouteContext) {
   const body = await r.text();
   return new NextResponse(body, {
     status: r.status,
-    headers: { "Content-Type": r.headers.get("content-type") ?? "application/json" }
+    headers: responseHeaders(r)
   });
 }

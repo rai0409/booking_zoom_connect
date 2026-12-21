@@ -1,9 +1,10 @@
+import { BadRequestException } from "@nestjs/common";
 import { DateTime } from "luxon";
 
 export function parseIsoToUtc(isoWithTz: string): Date {
   const dt = DateTime.fromISO(isoWithTz, { setZone: true });
-  if (!dt.isValid) {
-    throw new Error("Invalid datetime");
+  if (!dt.isValid || !/T.*(Z|[+-][0-9]{2}:[0-9]{2})$/i.test(isoWithTz)) {
+    throw new BadRequestException("Invalid datetime");
   }
   return dt.toUTC().toJSDate();
 }

@@ -100,6 +100,10 @@ function sha256Hex(input: string): string {
   return createHash("sha256").update(input).digest("hex");
 }
 
+export function linkReplayKey(operation: "confirm" | "cancel" | "reschedule", token: string) {
+  return operation + ":" + sha256Hex(token);
+}
+
 function getTimeBucket(bucketSeconds: number, nowMs = Date.now()): number {
   return Math.floor(nowMs / 1000 / bucketSeconds);
 }

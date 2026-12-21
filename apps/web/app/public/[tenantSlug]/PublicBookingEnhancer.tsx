@@ -66,8 +66,9 @@ export default function PublicBookingEnhancer({
         setErrorMessage("空き枠の解析に失敗しました。時間をおいて再度お試しください。");
         setSlots([]);
       } finally {
-        if (controller.signal.aborted || requestId !== requestSeqRef.current) return;
-        setLoading(false);
+        if (!controller.signal.aborted && requestId === requestSeqRef.current) {
+          setLoading(false);
+        }
       }
     })().catch(() => {
       if (controller.signal.aborted || requestId !== requestSeqRef.current) return;

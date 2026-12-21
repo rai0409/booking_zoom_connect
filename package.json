@@ -17,6 +17,22 @@
   },
   "devDependencies": {
     "turbo": "^2.0.6",
-    "typescript": "^5.5.4"
+    "typescript": "^5.5.4",
+    "@biomejs/biome": "2.6.10"
+  },
+  "pnpm": {
+    "overrides": {
+      "next>postcss": "8.5.34",
+      "@nestjs/platform-express>express": "4.22.3",
+      "@nestjs/platform-express>multer": "2.5.0",
+      "body-parser@1": "1.20.9",
+      "express>proxy-addr": "2.0.8",
+      "express>path-to-regexp": "0.1.13",
+      "@azure/service-bus>@azure/core-xml": "1.6.1",
+      "@tokenizer/inflate>fflate": "0.8.3"
+    }
+  },
+  "engines": {
+    "node": "22.24.0"
   }
 }
